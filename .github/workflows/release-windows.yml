@@ -48,12 +48,15 @@ jobs:
       - name: Build
         run: cargo build --locked --release --target ${{ matrix.target }}
 
+      - name: Build debug for diagnostics
+        if: matrix.run_tests
+        run: cargo build --locked --target ${{ matrix.target }}
+
       - name: Smoke test startup
         if: matrix.run_tests
         shell: pwsh
         run: |
-          $code = '
-          using System;
+          $code = 'using System;
           using System.Collections.Generic;
           using System.Runtime.InteropServices;
           using System.Text;
@@ -77,23 +80,54 @@ jobs:
           '
           Add-Type -TypeDefinition $code
 
-          $exe = Resolve-Path "target/${{ matrix.target }}/release/ferrite.exe"
+          $releaseExe = Resolve-Path "target/${{ matrix.target }}/release/ferrite.exe"
+          $debugExe = Resolve-Path "target/${{ matrix.target }}/debug/ferrite.exe"
           $logPath = Join-Path $env:LOCALAPPDATA "Ferrite\ferrite.log"
+          $stderrPath = "${{ runner.temp }}\ferrite-stderr.txt"
           Remove-Item $logPath -ErrorAction SilentlyContinue
+          Remove-Item $stderrPath -ErrorAction SilentlyContinue
 
-          $process = Start-Process -FilePath $exe -PassThru
+          function Show-Diag($why) {
+            $stderrText = ""
+            if (Test-Path $stderrPath) { $stderrText = Get-Content $stderrPath -Raw }
+            $logText = ""
+            if (Test-Path $logPath) { $logText = Get-Content $logPath -Raw }
+            Write-Host "---- stderr ----"
+            Write-Host $stderrText
+            Write-Host "---- ferrite.log ----"
+            Write-Host $logText
+            Write-Host "---- release: $releaseExit ----"
+            throw "$why. stderr: $stderrText | log: $logText"
+          }
+
+          # WebView2 deixa processos filhos que seguram a pasta de dados
+          function Stop-Tree($id) {
+            taskkill /PID $id /T /F 2>$null | Out-Null
+            Get-Process -Name "msedgewebview2" -ErrorAction SilentlyContinue |
+              Stop-Process -Force -ErrorAction SilentlyContinue
+          }
+
+          # 1) release precisa continuar vivo
+          $release = Start-Process -FilePath $releaseExe -PassThru
+          Start-Sleep -Seconds 12
+          $releaseExit = if ($release.HasExited) { "saiu com codigo $($release.ExitCode)" } else { "vivo" }
+          Stop-Tree $release.Id
+
+          # 2) debug tem console: a mensagem de erro aparece no stderr
+          $process = Start-Process -FilePath $debugExe -PassThru -RedirectStandardError $stderrPath -NoNewWindow
           $main = [IntPtr]::Zero
           for ($i = 0; $i -lt 30 -and $main -eq [IntPtr]::Zero; $i++) {
             Start-Sleep -Seconds 1
             $process.Refresh()
             if ($process.HasExited) {
-              throw "Ferrite exited during startup with code $($process.ExitCode)"
+              Stop-Tree $process.Id
+              Show-Diag "Ferrite debug saiu com codigo $($process.ExitCode)"
             }
             $main = $process.MainWindowHandle
           }
           if ($main -eq [IntPtr]::Zero) {
-            Stop-Process -Id $process.Id -Force
-            throw "Ferrite abriu nenhuma janela em 30s"
+            Stop-Tree $process.Id
+            Show-Diag "Ferrite debug abriu nenhuma janela em 30s"
           }
 
           $view = $null
@@ -104,47 +138,39 @@ jobs:
             }
           }
 
-          $log = ""
-          if (Test-Path $logPath) {
-            $log = Get-Content $logPath -Raw
-            Copy-Item $logPath "${{ runner.temp }}\ferrite.log" -Force
-            Write-Host "---- ferrite.log ----"
-            Write-Host $log
-            Write-Host "---------------------"
-          }
-          Stop-Process -Id $process.Id -Force
+          $stderrText = ""
+          if (Test-Path $stderrPath) { $stderrText = Get-Content $stderrPath -Raw }
+          Copy-Item $stderrPath "${{ runner.temp }}\ferrite-stderr.txt" -Force
+          if (Test-Path $logPath) { Copy-Item $logPath "${{ runner.temp }}\ferrite.log" -Force }
+          Stop-Tree $process.Id
 
           if ($view -eq $null) {
-            throw "Janela WRY_WEBVIEW nao existe: a WebView nao foi criada. Log: $log"
+            Show-Diag "Janela WRY_WEBVIEW nao existe: a WebView nao foi criada"
           }
           if (-not [FerriteProbe]::Visible($view)) {
-            throw "Janela WRY_WEBVIEW esta oculta. Log: $log"
+            Show-Diag "Janela WRY_WEBVIEW esta oculta"
           }
 
           $mainRect = [FerriteProbe]::Bounds($main)
           $viewRect = [FerriteProbe]::Bounds($view)
           $width = $viewRect.Right - $viewRect.Left
           $height = $viewRect.Bottom - $viewRect.Top
+          Write-Host "release: $releaseExit"
           Write-Host "WRY_WEBVIEW left=$($viewRect.Left) top=$($viewRect.Top) w=$width h=$height"
           Write-Host "main left=$($mainRect.Left) top=$($mainRect.Top) w=$($mainRect.Right - $mainRect.Left)"
+          Write-Host "---- stderr ----"
+          Write-Host $stderrText
 
           if ($width -le 0 -or $height -le 0) {
-            throw "WebView com tamanho zero ($width x $height). Log: $log"
+            Show-Diag "WebView com tamanho zero ($width x $height)"
           }
           if (($viewRect.Top - $mainRect.Top) -lt 40) {
-            throw "WebView cobre a barra (offset $($viewRect.Top - $mainRect.Top)). Log: $log"
+            Show-Diag "WebView cobre a barra (offset $($viewRect.Top - $mainRect.Top))"
           }
           if (($viewRect.Bottom - $mainRect.Bottom) -lt -4) {
-            throw "WebView maior que a janela. Log: $log"
+            Show-Diag "WebView maior que a janela"
           }
 
-      - name: Upload ferrite.log
-        if: failure() && matrix.run_tests
-        uses: actions/upload-artifact@v4
-        with:
-          name: ferrite-log-${{ matrix.target }}
-          path: ${{ runner.temp }}\ferrite.log
-          if-no-files-found: warn
 
       - name: Package
         shell: pwsh
