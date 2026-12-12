@@ -15,7 +15,8 @@ Alvo suportado: Windows 10/11 (x64 e ARM64) com WebView2. Linux e macOS podem co
 ## Requisitos
 
 - Rust 1.92 ou mais novo
-- Windows 10/11 com WebView2 Runtime. Windows 11 já inclui. No Windows 10 instale o Evergreen Runtime da Microsoft.
+- Windows 11 (x64 ou ARM64): a WebView2 Runtime já vem com o sistema
+- Windows 10 em ARM64: instale a WebView2 Evergreen Runtime ARM64 da Microsoft. Sem ela o Ferrite abre apenas a barra e mostra o erro na área da página
 
 ## Build
 
@@ -68,6 +69,14 @@ Cookies, cache e sessão ficam no `WebContext`:
 - Windows: `%LOCALAPPDATA%\Ferrite\webview2`
 - Linux: `~/.local/share/Ferrite/webview2`
 - macOS: `~/Library/Application Support/Ferrite/webview2`
+
+## Diagnóstico
+
+O build de release não abre console, então o Ferrite grava um log em:
+
+- `%LOCALAPPDATA%\Ferrite\ferrite.log`
+
+Lá ficam a abertura de cada aba, os bounds enviados à WebView, o estado das abas a cada ~5 segundos e o erro exato da wry quando a WebView não é criada. Em falha, a interface também mostra a mensagem na área da página.
 
 ## CI/CD
 

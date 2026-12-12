@@ -52,13 +52,96 @@ jobs:
         if: matrix.run_tests
         shell: pwsh
         run: |
+          $code = '
+          using System;
+          using System.Collections.Generic;
+          using System.Runtime.InteropServices;
+          using System.Text;
+          public static class FerriteProbe {
+            private delegate bool EnumChildProc(IntPtr hWnd, IntPtr lParam);
+            [DllImport("user32.dll")] private static extern bool EnumChildWindows(IntPtr hWnd, EnumChildProc proc, IntPtr lParam);
+            [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hWnd);
+            [DllImport("user32.dll")] private static extern int GetClassName(IntPtr hWnd, StringBuilder name, int max);
+            [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hWnd, out Rect rect);
+            [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left; public int Top; public int Right; public int Bottom; }
+            private static readonly List<IntPtr> found = new List<IntPtr>();
+            public static List<IntPtr> Children(IntPtr parent) {
+              found.Clear();
+              EnumChildWindows(parent, delegate (IntPtr h, IntPtr l) { found.Add(h); return true; }, IntPtr.Zero);
+              return found;
+            }
+            public static string Class(IntPtr h) { var b = new StringBuilder(256); GetClassName(h, b, 256); return b.ToString(); }
+            public static bool Visible(IntPtr h) { return IsWindowVisible(h); }
+            public static Rect Rect(IntPtr h) { Rect r; GetWindowRect(h, out r); return r; }
+          }
+          '
+          Add-Type -TypeDefinition $code
+
           $exe = Resolve-Path "target/${{ matrix.target }}/release/ferrite.exe"
+          $logPath = Join-Path $env:LOCALAPPDATA "Ferrite\ferrite.log"
+          Remove-Item $logPath -ErrorAction SilentlyContinue
+
           $process = Start-Process -FilePath $exe -PassThru
-          Start-Sleep -Seconds 8
-          if ($process.HasExited) {
-            throw "Ferrite exited during startup with code $($process.ExitCode)"
+          $main = [IntPtr]::Zero
+          for ($i = 0; $i -lt 30 -and $main -eq [IntPtr]::Zero; $i++) {
+            Start-Sleep -Seconds 1
+            $process.Refresh()
+            if ($process.HasExited) {
+              throw "Ferrite exited during startup with code $($process.ExitCode)"
+            }
+            $main = $process.MainWindowHandle
+          }
+          if ($main -eq [IntPtr]::Zero) {
+            Stop-Process -Id $process.Id -Force
+            throw "Ferrite abriu nenhuma janela em 30s"
+          }
+
+          $view = $null
+          for ($i = 0; $i -lt 20 -and $view -eq $null; $i++) {
+            Start-Sleep -Seconds 1
+            foreach ($child in [FerriteProbe]::Children($main)) {
+              if ([FerriteProbe]::Class($child) -eq "WRY_WEBVIEW") { $view = $child; break }
+            }
+          }
+
+          $log = ""
+          if (Test-Path $logPath) {
+            $log = Get-Content $logPath -Raw
+            Copy-Item $logPath "${{ runner.temp }}\ferrite.log" -Force
           }
           Stop-Process -Id $process.Id -Force
+
+          if ($view -eq $null) {
+            throw "Janela WRY_WEBVIEW nao existe: a WebView nao foi criada. Log: $log"
+          }
+          if (-not [FerriteProbe]::Visible($view)) {
+            throw "Janela WRY_WEBVIEW esta oculta. Log: $log"
+          }
+
+          $mainRect = [FerriteProbe]::Rect($main)
+          $viewRect = [FerriteProbe]::Rect($view)
+          $width = $viewRect.Right - $viewRect.Left
+          $height = $viewRect.Bottom - $viewRect.Top
+          Write-Host "WRY_WEBVIEW left=$($viewRect.Left) top=$($viewRect.Top) w=$width h=$height"
+          Write-Host "main left=$($mainRect.Left) top=$($mainRect.Top) w=$($mainRect.Right - $mainRect.Left)"
+
+          if ($width -le 0 -or $height -le 0) {
+            throw "WebView com tamanho zero ($width x $height). Log: $log"
+          }
+          if (($viewRect.Top - $mainRect.Top) -lt 40) {
+            throw "WebView cobre a barra (offset $($viewRect.Top - $mainRect.Top)). Log: $log"
+          }
+          if (($viewRect.Bottom - $mainRect.Bottom) -lt -4) {
+            throw "WebView maior que a janela. Log: $log"
+          }
+
+      - name: Upload ferrite.log
+        if: failure() && matrix.run_tests
+        uses: actions/upload-artifact@v4
+        with:
+          name: ferrite-log-${{ matrix.target }}
+          path: ${{ runner.temp }}\ferrite.log
+          if-no-files-found: warn
 
       - name: Package
         shell: pwsh

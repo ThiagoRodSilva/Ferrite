@@ -9,6 +9,7 @@ use std::{
 use eframe::egui;
 use wry::{Rect, WebContext, WebView, WebViewBuilder};
 
+use crate::log_line;
 use crate::{navigation, shortcuts::Action};
 
 #[derive(Debug)]
@@ -102,6 +103,22 @@ impl Browser {
         self.error.as_deref()
     }
 
+    /// Resumo do estado das abas, usado pelo log periódico.
+    pub fn describe(&self) -> String {
+        let tabs: Vec<String> = self
+            .tabs
+            .iter()
+            .map(|tab| {
+                format!(
+                    "(id={} visivel={} titulo={:?} url={})",
+                    tab.id, tab.visible, tab.title, tab.url
+                )
+            })
+            .collect();
+
+        format!("abas={}", tabs.join(", "))
+    }
+
     /// Lê a fila preenchida pelos callbacks da WebView.
     pub fn poll(&mut self) -> Vec<Action> {
         let mut actions = Vec::new();
@@ -144,6 +161,8 @@ impl Browser {
         self.error = None;
         let id = self.next_id;
         self.next_id += 1;
+
+        log_line(&format!("abrindo aba {id} url={url} bounds={bounds:?}"));
 
         let events = self.events.clone();
         let repaint = ctx.clone();
@@ -196,9 +215,11 @@ impl Browser {
                     visible: true,
                 });
                 self.active = self.tabs.len() - 1;
+                log_line(&format!("aba {id} criada (total={})", self.tabs.len()));
                 true
             }
             Err(err) => {
+                log_line(&format!("aba {id} falhou: {err}"));
                 self.error = Some(format!("Falha ao criar o WebView: {err}"));
                 false
             }
@@ -242,7 +263,9 @@ impl Browser {
     pub fn load_active(&mut self, url: &str) {
         if let Some(tab) = self.tabs.get_mut(self.active) {
             tab.url = url.to_string();
+            log_line(&format!("carregando {} na aba {}", url, tab.id));
             if let Err(err) = tab.webview.load_url(url) {
+                log_line(&format!("load_url falhou na aba {}: {err}", tab.id));
                 self.error = Some(format!("Falha ao navegar: {err}"));
             }
         }
@@ -278,22 +301,29 @@ impl Browser {
         }
     }
 
-    /// Mostra só a aba ativa e mantém os bounds de todas atualizados.
+    /// Mostra só a aba ativa e reaplica os bounds em todas as abas.
+    ///
+    /// Os bounds são reenviados em todo frame: no Windows a wry instala um
+    /// subclass no HWND pai que redefine os bounds do WebView para a área
+    /// cliente inteira quando chega `WM_SIZE`. Com cache, a redefinição ficava
+    /// permanente e a WebView cobria a barra.
     pub fn apply_bounds(&mut self, bounds: Rect) {
-        let bounds_changed = self.last_bounds != Some(bounds);
+        if self.last_bounds != Some(bounds) {
+            log_line(&format!("bounds agora {bounds:?}"));
+            self.last_bounds = Some(bounds);
+        }
 
         for (index, tab) in self.tabs.iter_mut().enumerate() {
             let should_show = index == self.active;
             if tab.visible != should_show {
                 let _ = tab.webview.set_visible(should_show);
                 tab.visible = should_show;
+                log_line(&format!("aba {} visivel={should_show}", tab.id));
             }
-            if bounds_changed {
-                let _ = tab.webview.set_bounds(bounds);
+            if let Err(err) = tab.webview.set_bounds(bounds) {
+                log_line(&format!("aba {} set_bounds falhou: {err}", tab.id));
             }
         }
-
-        self.last_bounds = Some(bounds);
     }
 }
 
@@ -301,6 +331,10 @@ fn data_context() -> (WebContext, Option<String>) {
     let data_dir = dirs::data_local_dir()
         .or_else(dirs::data_dir)
         .map(|dir| dir.join("Ferrite").join("webview2"));
+
+    if let Some(dir) = &data_dir {
+        log_line(&format!("perfil WebView2 em {}", dir.display()));
+    }
 
     match data_dir {
         Some(dir) => match fs::create_dir_all(&dir) {

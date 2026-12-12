@@ -8,12 +8,55 @@ mod navigation;
 mod shortcuts;
 mod ui;
 
+use std::{
+    fs,
+    io::Write,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
 use eframe::egui;
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::Rect;
 
 use browser::Browser;
 use ui::{ToolbarResponse, UiAction};
+
+const LOG_NAME: &str = "ferrite.log";
+const LOG_MAX_BYTES: u64 = 1_000_000;
+
+/// Escreve diagnóstico em `%LOCALAPPDATA%\Ferrite\ferrite.log`.
+/// O release não tem console (`windows_subsystem = "windows"`), então o log é a
+/// única forma de saber porque a WebView falhou.
+pub(crate) fn log_line(message: &str) {
+    let Some(data_dir) = dirs::data_local_dir().or_else(dirs::data_dir) else {
+        return;
+    };
+    let dir = data_dir.join("Ferrite");
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+
+    let path = dir.join(LOG_NAME);
+    let oversized = fs::metadata(&path)
+        .map(|meta| meta.len() > LOG_MAX_BYTES)
+        .unwrap_or(false);
+
+    let mut options = fs::OpenOptions::new();
+    if oversized {
+        options.write(true).truncate(true);
+    } else {
+        options.create(true).append(true);
+    }
+
+    let Ok(mut file) = options.open(&path) else {
+        return;
+    };
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default();
+    let _ = file.write_all(format!("[{seconds}] {message}\n").as_bytes());
+}
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -37,11 +80,19 @@ struct FerriteApp {
     address_has_focus: bool,
     request_address_focus: bool,
     window_title: String,
+    frames: u64,
 }
 
 impl FerriteApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         configure_style(&cc.egui_ctx);
+        log_line(&format!(
+            "Ferrite {} iniciado, log em {:?}",
+            env!("CARGO_PKG_VERSION"),
+            dirs::data_local_dir()
+                .or_else(dirs::data_dir)
+                .map(|dir| dir.join("Ferrite").join(LOG_NAME))
+        ));
 
         Self {
             browser: Browser::new(),
@@ -49,6 +100,7 @@ impl FerriteApp {
             address_has_focus: false,
             request_address_focus: false,
             window_title: "Ferrite".to_string(),
+            frames: 0,
         }
     }
 
@@ -130,6 +182,7 @@ impl FerriteApp {
 impl eframe::App for FerriteApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.frames += 1;
 
         let mut actions = self.browser.poll();
         if let Some(action) = shortcuts::from_egui(&ctx) {
@@ -212,14 +265,34 @@ impl eframe::App for FerriteApp {
             .show(ui, |ui| {
                 if let Some(error) = self.browser.error() {
                     ui.vertical_centered(|ui| {
-                        ui.add_space(40.0);
-                        ui.heading("Ferrite");
-                        ui.label(error);
+                        ui.add_space(60.0);
+                        ui.label(egui::RichText::new("Ferrite não conseguiu abrir a página").size(24.0));
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new(error).size(16.0));
+                        ui.add_space(12.0);
+                        ui.label(egui::RichText::new(
+                            "Instale a WebView2 Runtime da Microsoft e digite uma URL acima para tentar de novo.",
+                        ).size(14.0));
                         ui.add_space(6.0);
-                        ui.label("Digite uma URL acima para tentar abrir a WebView novamente.");
+                        ui.label(
+                            egui::RichText::new(
+                                "Os detalhes ficam em %LOCALAPPDATA%\\Ferrite\\ferrite.log",
+                            )
+                            .size(13.0)
+                            .color(egui::Color32::from_rgb(150, 150, 155)),
+                        );
                     });
                 }
             });
+
+        // A `Rect` da wry é lógica: converte pontos do egui para pixels físicos.
+        if self.frames.is_multiple_of(300) {
+            log_line(&format!(
+                "estado: {} | bounds={:?}",
+                self.browser.describe(),
+                bounds
+            ));
+        }
 
         self.update_title(&ctx);
     }
@@ -238,12 +311,14 @@ fn shortcut_action(action: shortcuts::Action) -> UiAction {
 
 fn webview_bounds(ctx: &egui::Context, toolbar_bottom: f32) -> Rect {
     let content = ctx.content_rect();
-    let zoom = ctx.zoom_factor();
+    // `zoom_factor()` é só o zoom do egui (1.0); `pixels_per_point()` inclui a
+    // escala do monitor, que é o que a wry espera para converter lógico->físico.
+    let scale = ctx.pixels_per_point();
 
-    let left = content.min.x * zoom;
-    let top = toolbar_bottom * zoom;
-    let bottom = content.max.y * zoom;
-    let width = content.width() * zoom;
+    let left = content.min.x * scale;
+    let top = toolbar_bottom * scale;
+    let bottom = content.max.y * scale;
+    let width = content.width() * scale;
 
     Rect {
         position: LogicalPosition::new(left, top).into(),
