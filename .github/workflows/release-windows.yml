@@ -62,8 +62,8 @@ jobs:
             [DllImport("user32.dll")] private static extern bool EnumChildWindows(IntPtr hWnd, EnumChildProc proc, IntPtr lParam);
             [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hWnd);
             [DllImport("user32.dll")] private static extern int GetClassName(IntPtr hWnd, StringBuilder name, int max);
-            [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hWnd, out Rect rect);
-            [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left; public int Top; public int Right; public int Bottom; }
+            [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hWnd, out WinRect rect);
+            [StructLayout(LayoutKind.Sequential)] public struct WinRect { public int Left; public int Top; public int Right; public int Bottom; }
             private static readonly List<IntPtr> found = new List<IntPtr>();
             public static List<IntPtr> Children(IntPtr parent) {
               found.Clear();
@@ -72,7 +72,7 @@ jobs:
             }
             public static string Class(IntPtr h) { var b = new StringBuilder(256); GetClassName(h, b, 256); return b.ToString(); }
             public static bool Visible(IntPtr h) { return IsWindowVisible(h); }
-            public static Rect Rect(IntPtr h) { Rect r; GetWindowRect(h, out r); return r; }
+            public static WinRect Bounds(IntPtr h) { WinRect r; GetWindowRect(h, out r); return r; }
           }
           '
           Add-Type -TypeDefinition $code
@@ -108,6 +108,9 @@ jobs:
           if (Test-Path $logPath) {
             $log = Get-Content $logPath -Raw
             Copy-Item $logPath "${{ runner.temp }}\ferrite.log" -Force
+            Write-Host "---- ferrite.log ----"
+            Write-Host $log
+            Write-Host "---------------------"
           }
           Stop-Process -Id $process.Id -Force
 
@@ -118,8 +121,8 @@ jobs:
             throw "Janela WRY_WEBVIEW esta oculta. Log: $log"
           }
 
-          $mainRect = [FerriteProbe]::Rect($main)
-          $viewRect = [FerriteProbe]::Rect($view)
+          $mainRect = [FerriteProbe]::Bounds($main)
+          $viewRect = [FerriteProbe]::Bounds($view)
           $width = $viewRect.Right - $viewRect.Left
           $height = $viewRect.Bottom - $viewRect.Top
           Write-Host "WRY_WEBVIEW left=$($viewRect.Left) top=$($viewRect.Top) w=$width h=$height"

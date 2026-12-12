@@ -11,7 +11,7 @@ mod ui;
 use std::{
     fs,
     io::Write,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use eframe::egui;
@@ -80,7 +80,7 @@ struct FerriteApp {
     address_has_focus: bool,
     request_address_focus: bool,
     window_title: String,
-    frames: u64,
+    heartbeat: Instant,
 }
 
 impl FerriteApp {
@@ -100,7 +100,7 @@ impl FerriteApp {
             address_has_focus: false,
             request_address_focus: false,
             window_title: "Ferrite".to_string(),
-            frames: 0,
+            heartbeat: Instant::now(),
         }
     }
 
@@ -182,7 +182,9 @@ impl FerriteApp {
 impl eframe::App for FerriteApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.frames += 1;
+        // egui só desenha quando acontece algo; o timer mantém o polling e o
+        // log de estado rodando mesmo sem eventos.
+        ctx.request_repaint_after(Duration::from_secs(5));
 
         let mut actions = self.browser.poll();
         if let Some(action) = shortcuts::from_egui(&ctx) {
@@ -285,12 +287,11 @@ impl eframe::App for FerriteApp {
                 }
             });
 
-        // A `Rect` da wry é lógica: converte pontos do egui para pixels físicos.
-        if self.frames.is_multiple_of(300) {
+        if self.heartbeat.elapsed() >= Duration::from_secs(5) {
+            self.heartbeat = Instant::now();
             log_line(&format!(
-                "estado: {} | bounds={:?}",
-                self.browser.describe(),
-                bounds
+                "estado: {} | bounds={bounds:?}",
+                self.browser.describe()
             ));
         }
 
