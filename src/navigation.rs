@@ -1,0 +1,133 @@
+//! Normalização de entrada da barra de endereço.
+
+use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+
+pub const HOME_URL: &str = "https://duckduckgo.com/";
+const SEARCH_PREFIX: &str = "https://duckduckgo.com/?q=";
+const SCHEMES: [&str; 6] = [
+    "http://",
+    "https://",
+    "file://",
+    "data:",
+    "about:",
+    "view-source:",
+];
+
+/// Transforma o texto digitado em uma URL navegável.
+///
+/// Entrada vazia abre a home. URL com esquema conhecido passa direto.
+/// Host plausível recebe `https://`. Qualquer outra coisa vira busca no DuckDuckGo.
+pub fn resolve(input: &str) -> String {
+    let input = input.trim();
+    if input.is_empty() {
+        return HOME_URL.to_string();
+    }
+
+    if has_known_scheme(input) {
+        return input.to_string();
+    }
+
+    if looks_like_host(input) {
+        return format!("https://{input}");
+    }
+
+    let query = utf8_percent_encode(input, NON_ALPHANUMERIC);
+    format!("{SEARCH_PREFIX}{query}")
+}
+
+fn has_known_scheme(input: &str) -> bool {
+    let lower = input.to_ascii_lowercase();
+    SCHEMES.iter().any(|scheme| lower.starts_with(scheme))
+}
+
+fn looks_like_host(input: &str) -> bool {
+    if input.chars().any(char::is_whitespace) {
+        return false;
+    }
+
+    let host = match input.split(['/', '?', '#']).next() {
+        Some(host) if !host.is_empty() => host,
+        _ => return false,
+    };
+
+    if host == "localhost" || host.starts_with("localhost:") || host.starts_with('[') {
+        return true;
+    }
+
+    let host_without_port = match host.rsplit_once(':') {
+        Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => host,
+    };
+
+    if host_without_port.is_empty() {
+        return false;
+    }
+
+    if host_without_port.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
+
+    match host_without_port.rsplit_once('.') {
+        Some((name, tld)) => {
+            !name.is_empty()
+                && tld.len() >= 2
+                && tld.bytes().all(|b| b.is_ascii_alphabetic())
+                && host_without_port
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        }
+        None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_goes_home() {
+        assert_eq!(resolve("  "), HOME_URL);
+    }
+
+    #[test]
+    fn keeps_known_scheme() {
+        assert_eq!(
+            resolve("https://example.com/a?b=1"),
+            "https://example.com/a?b=1"
+        );
+        assert_eq!(resolve("HTTP://EXAMPLE.COM"), "HTTP://EXAMPLE.COM");
+        assert_eq!(resolve("about:blank"), "about:blank");
+    }
+
+    #[test]
+    fn adds_https_to_domain() {
+        assert_eq!(resolve("example.com"), "https://example.com");
+        assert_eq!(resolve("example.com/path"), "https://example.com/path");
+    }
+
+    #[test]
+    fn keeps_ports() {
+        assert_eq!(resolve("localhost:8080"), "https://localhost:8080");
+        assert_eq!(resolve("127.0.0.1:3000/app"), "https://127.0.0.1:3000/app");
+        assert_eq!(resolve("[::1]:3000"), "https://[::1]:3000");
+    }
+
+    #[test]
+    fn plain_text_searches() {
+        assert_eq!(resolve("rust"), "https://duckduckgo.com/?q=rust");
+        assert_eq!(
+            resolve("rust lang"),
+            "https://duckduckgo.com/?q=rust%20lang"
+        );
+    }
+
+    #[test]
+    fn single_label_host_searches() {
+        assert_eq!(resolve("intranet"), "https://duckduckgo.com/?q=intranet");
+    }
+
+    #[test]
+    fn query_is_escaped() {
+        assert_eq!(resolve("a&b=c"), "https://duckduckgo.com/?q=a%26b%3Dc");
+    }
+}

@@ -1,0 +1,321 @@
+//! Estado do navegador, abas e WebContext persistente.
+
+use std::{
+    collections::VecDeque,
+    fs,
+    sync::{Arc, Mutex},
+};
+
+use eframe::egui;
+use wry::{Rect, WebContext, WebView, WebViewBuilder};
+
+use crate::{navigation, shortcuts::Action};
+
+#[derive(Debug)]
+enum BrowserEvent {
+    Title(u64, String),
+    Url(u64, String),
+    Shortcut(Action),
+}
+
+pub struct Tab {
+    id: u64,
+    title: String,
+    url: String,
+    webview: WebView,
+    visible: bool,
+}
+
+impl Tab {
+    pub fn display_title(&self) -> String {
+        let title = self.title.trim();
+        if !title.is_empty() {
+            return title.to_string();
+        }
+        if let Some(host) = host_of(&self.url) {
+            return host.to_string();
+        }
+        "New Tab".to_string()
+    }
+}
+
+fn host_of(url: &str) -> Option<&str> {
+    let rest = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let host = rest.split(['/', '?', '#']).next()?;
+    (!host.is_empty()).then_some(host)
+}
+
+pub struct Browser {
+    // `tabs` precisa ser declarado antes do contexto: WebViews são dropadas primeiro.
+    tabs: Vec<Tab>,
+    context: WebContext,
+    active: usize,
+    events: Arc<Mutex<VecDeque<BrowserEvent>>>,
+    next_id: u64,
+    initial_attempted: bool,
+    error: Option<String>,
+    last_bounds: Option<Rect>,
+}
+
+impl Browser {
+    pub fn new() -> Self {
+        let (context, warning) = data_context();
+        if let Some(warning) = warning {
+            eprintln!("ferrite: {warning}");
+        }
+
+        Self {
+            tabs: Vec::new(),
+            context,
+            active: 0,
+            events: Arc::new(Mutex::new(VecDeque::new())),
+            next_id: 1,
+            initial_attempted: false,
+            error: None,
+            last_bounds: None,
+        }
+    }
+
+    pub fn tabs(&self) -> &[Tab] {
+        &self.tabs
+    }
+
+    pub fn active_index(&self) -> usize {
+        self.active
+    }
+
+    pub fn active_url(&self) -> String {
+        self.tabs
+            .get(self.active)
+            .map(|tab| tab.url.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn active_title(&self) -> String {
+        self.tabs
+            .get(self.active)
+            .map(Tab::display_title)
+            .unwrap_or_else(|| "Ferrite".to_string())
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// Lê a fila preenchida pelos callbacks da WebView.
+    pub fn poll(&mut self) -> Vec<Action> {
+        let mut actions = Vec::new();
+        let mut queue = self.events.lock().unwrap();
+
+        while let Some(event) = queue.pop_front() {
+            match event {
+                BrowserEvent::Title(id, title) => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+                        tab.title = title;
+                    }
+                }
+                BrowserEvent::Url(id, url) => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+                        tab.url = url;
+                    }
+                }
+                BrowserEvent::Shortcut(action) => actions.push(action),
+            }
+        }
+
+        actions
+    }
+
+    pub fn ensure_initial_tab(&mut self, frame: &eframe::Frame, bounds: Rect, ctx: &egui::Context) {
+        if self.tabs.is_empty() && !self.initial_attempted {
+            self.initial_attempted = true;
+            self.open_tab(frame, bounds, navigation::HOME_URL, ctx);
+        }
+    }
+
+    /// Cria e ativa uma aba. Retorna `false` se a WebView falhar.
+    pub fn open_tab(
+        &mut self,
+        frame: &eframe::Frame,
+        bounds: Rect,
+        url: &str,
+        ctx: &egui::Context,
+    ) -> bool {
+        self.error = None;
+        let id = self.next_id;
+        self.next_id += 1;
+
+        let events = self.events.clone();
+        let repaint = ctx.clone();
+
+        let navigation_events = events.clone();
+        let navigation_repaint = repaint.clone();
+        let title_events = events.clone();
+        let title_repaint = repaint.clone();
+        let ipc_events = events;
+        let ipc_repaint = repaint;
+
+        let builder = WebViewBuilder::new_with_web_context(&mut self.context)
+            .with_url(url)
+            .with_bounds(bounds)
+            .with_visible(true)
+            .with_focused(true)
+            .with_initialization_script(crate::shortcuts::INIT_SCRIPT)
+            .with_navigation_handler(move |url| {
+                navigation_events
+                    .lock()
+                    .unwrap()
+                    .push_back(BrowserEvent::Url(id, url));
+                navigation_repaint.request_repaint();
+                true
+            })
+            .with_document_title_changed_handler(move |title| {
+                title_events
+                    .lock()
+                    .unwrap()
+                    .push_back(BrowserEvent::Title(id, title));
+                title_repaint.request_repaint();
+            })
+            .with_ipc_handler(move |request| {
+                if let Some(action) = crate::shortcuts::parse_ipc(request.body()) {
+                    ipc_events
+                        .lock()
+                        .unwrap()
+                        .push_back(BrowserEvent::Shortcut(action));
+                    ipc_repaint.request_repaint();
+                }
+            });
+
+        match builder.build_as_child(frame) {
+            Ok(webview) => {
+                self.tabs.push(Tab {
+                    id,
+                    title: String::new(),
+                    url: url.to_string(),
+                    webview,
+                    visible: true,
+                });
+                self.active = self.tabs.len() - 1;
+                true
+            }
+            Err(err) => {
+                self.error = Some(format!("Falha ao criar o WebView: {err}"));
+                false
+            }
+        }
+    }
+
+    pub fn close_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+
+        self.tabs.remove(index);
+
+        if self.tabs.is_empty() {
+            self.active = 0;
+        } else if self.active > index {
+            self.active -= 1;
+        } else if self.active >= self.tabs.len() {
+            self.active = self.tabs.len() - 1;
+        }
+    }
+
+    pub fn select_tab(&mut self, index: usize) {
+        if index < self.tabs.len() {
+            self.active = index;
+        }
+    }
+
+    pub fn next_tab(&mut self) {
+        if !self.tabs.is_empty() {
+            self.active = (self.active + 1) % self.tabs.len();
+        }
+    }
+
+    pub fn previous_tab(&mut self) {
+        if !self.tabs.is_empty() {
+            self.active = (self.active + self.tabs.len() - 1) % self.tabs.len();
+        }
+    }
+
+    pub fn load_active(&mut self, url: &str) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.url = url.to_string();
+            if let Err(err) = tab.webview.load_url(url) {
+                self.error = Some(format!("Falha ao navegar: {err}"));
+            }
+        }
+    }
+
+    pub fn reload_active(&mut self) {
+        if let Some(tab) = self.tabs.get(self.active) {
+            let _ = tab.webview.reload();
+        }
+    }
+
+    pub fn back(&mut self) {
+        if let Some(tab) = self.tabs.get(self.active) {
+            let _ = tab.webview.go_back();
+        }
+    }
+
+    pub fn forward(&mut self) {
+        if let Some(tab) = self.tabs.get(self.active) {
+            let _ = tab.webview.go_forward();
+        }
+    }
+
+    pub fn focus_active(&self) {
+        if let Some(tab) = self.tabs.get(self.active) {
+            let _ = tab.webview.focus();
+        }
+    }
+
+    pub fn focus_parent(&self) {
+        if let Some(tab) = self.tabs.get(self.active) {
+            let _ = tab.webview.focus_parent();
+        }
+    }
+
+    /// Mostra só a aba ativa e mantém os bounds de todas atualizados.
+    pub fn apply_bounds(&mut self, bounds: Rect) {
+        let bounds_changed = self.last_bounds != Some(bounds);
+
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            let should_show = index == self.active;
+            if tab.visible != should_show {
+                let _ = tab.webview.set_visible(should_show);
+                tab.visible = should_show;
+            }
+            if bounds_changed {
+                let _ = tab.webview.set_bounds(bounds);
+            }
+        }
+
+        self.last_bounds = Some(bounds);
+    }
+}
+
+fn data_context() -> (WebContext, Option<String>) {
+    let data_dir = dirs::data_local_dir()
+        .or_else(dirs::data_dir)
+        .map(|dir| dir.join("Ferrite").join("webview2"));
+
+    match data_dir {
+        Some(dir) => match fs::create_dir_all(&dir) {
+            Ok(()) => (WebContext::new(Some(dir)), None),
+            Err(err) => (
+                WebContext::default(),
+                Some(format!(
+                    "não foi possível criar {} ({err}); usando o diretório padrão do WebView2",
+                    dir.display()
+                )),
+            ),
+        },
+        None => (
+            WebContext::default(),
+            Some("diretório de dados indisponível; usando o padrão do WebView2".to_string()),
+        ),
+    }
+}

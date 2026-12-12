@@ -1,0 +1,25 @@
+[package]
+name = "ferrite"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.92"
+description = "Navegador desktop leve com WebView nativa e barra egui"
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = [
+    "glow",
+    "default_fonts",
+    "clipboard",
+    "x11",
+] }
+wry = "0.58"
+dirs = "7"
+percent-encoding = "2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
