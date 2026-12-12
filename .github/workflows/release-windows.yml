@@ -48,6 +48,18 @@ jobs:
       - name: Build
         run: cargo build --locked --release --target ${{ matrix.target }}
 
+      - name: Smoke test startup
+        if: matrix.run_tests
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path "target/${{ matrix.target }}/release/ferrite.exe"
+          $process = Start-Process -FilePath $exe -PassThru
+          Start-Sleep -Seconds 8
+          if ($process.HasExited) {
+            throw "Ferrite exited during startup with code $($process.ExitCode)"
+          }
+          Stop-Process -Id $process.Id -Force
+
       - name: Package
         shell: pwsh
         run: |
