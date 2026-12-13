@@ -2,7 +2,7 @@ name: release-windows
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["latest"]
     # refs são case-sensitive: a branch principal aqui é "Master".
     branches: [Master, master, main]
 
