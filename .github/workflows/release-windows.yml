@@ -4,6 +4,9 @@ on:
   push:
     tags:
       - "v*"
+    branches: [Master, master, main]
+  pull_request:
+  
   workflow_dispatch:
 
 permissions:
