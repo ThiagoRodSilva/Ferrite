@@ -2,7 +2,8 @@ name: ci
 
 on:
   push:
-    branches: [main, master]
+    # refs são case-sensitive: a branch principal aqui é "Master".
+    branches: [Master, master, main]
   pull_request:
 
 jobs:
