@@ -104,14 +104,22 @@ impl Browser {
     }
 
     /// Resumo do estado das abas, usado pelo log periódico.
+    ///
+    /// Inclui o retângulo real da janela filha via `bounds()`, para comparar
+    /// com o que foi pedido em `set_bounds` (no Windows o retorno é em pixels
+    /// físicos, então o valor deve ser maior sob escala HiDPI).
     pub fn describe(&self) -> String {
         let tabs: Vec<String> = self
             .tabs
             .iter()
             .map(|tab| {
+                let real = match tab.webview.bounds() {
+                    Ok(rect) => format!("{rect:?}"),
+                    Err(err) => format!("erro={err}"),
+                };
                 format!(
-                    "(id={} visivel={} titulo={:?} url={})",
-                    tab.id, tab.visible, tab.title, tab.url
+                    "(id={} visivel={} pedido={:?} real={} titulo={:?} url={})",
+                    tab.id, tab.visible, self.last_bounds, real, tab.title, tab.url
                 )
             })
             .collect();
