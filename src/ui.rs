@@ -144,3 +144,29 @@ fn tab_label(title: &str) -> String {
     label.push_str("...");
     label
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_title_is_kept() {
+        assert_eq!(tab_label("abc"), "abc");
+        assert_eq!(tab_label(&"x".repeat(24)), "x".repeat(24));
+    }
+
+    #[test]
+    fn long_title_is_truncated() {
+        let label = tab_label(&"x".repeat(25));
+        assert_eq!(label.chars().count(), 24);
+        assert!(label.ends_with("..."));
+    }
+
+    #[test]
+    fn truncation_counts_chars_not_bytes() {
+        let title = "é".repeat(30);
+        let label = tab_label(&title);
+        assert_eq!(label.chars().count(), 24);
+        assert!(label.starts_with(&"é".repeat(21)));
+    }
+}

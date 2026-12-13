@@ -127,6 +127,45 @@ mod tests {
     }
 
     #[test]
+    fn unknown_scheme_searches() {
+        assert_eq!(
+            resolve("ftp://example.com"),
+            "https://duckduckgo.com/?q=ftp%3A%2F%2Fexample%2Ecom"
+        );
+    }
+
+    #[test]
+    fn short_tld_searches() {
+        assert_eq!(
+            resolve("example.c"),
+            "https://duckduckgo.com/?q=example%2Ec"
+        );
+    }
+
+    #[test]
+    fn non_numeric_port_searches() {
+        assert_eq!(
+            resolve("example.com:80x"),
+            "https://duckduckgo.com/?q=example%2Ecom%3A80x"
+        );
+    }
+
+    #[test]
+    fn data_and_view_source_pass_through() {
+        assert_eq!(resolve("data:text/html,x"), "data:text/html,x");
+        assert_eq!(
+            resolve("view-source:https://example.com"),
+            "view-source:https://example.com"
+        );
+    }
+
+    #[test]
+    fn bare_localhost_and_ip_become_hosts() {
+        assert_eq!(resolve("localhost"), "https://localhost");
+        assert_eq!(resolve("192.168.0.1"), "https://192.168.0.1");
+    }
+
+    #[test]
     fn query_is_escaped() {
         assert_eq!(resolve("a&b=c"), "https://duckduckgo.com/?q=a%26b%3Dc");
     }

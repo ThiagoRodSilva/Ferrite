@@ -141,6 +141,100 @@ mod tests {
     fn ipc_names_parse() {
         assert_eq!(parse_ipc("shortcut:new_tab"), Some(Action::NewTab));
         assert_eq!(parse_ipc(" shortcut:close_tab "), Some(Action::CloseTab));
+        assert_eq!(parse_ipc("shortcut:new_tab "), Some(Action::NewTab));
+        assert_eq!(parse_ipc("shortcut:NEW_TAB"), None);
+        assert_eq!(parse_ipc("shortcut:"), None);
+        assert_eq!(parse_ipc("x shortcut:new_tab"), None);
         assert_eq!(parse_ipc("whatever"), None);
+    }
+
+    #[test]
+    fn ctrl_tab_goes_next() {
+        assert_eq!(from_key(ctrl(), egui::Key::Tab), Some(Action::NextTab));
+    }
+
+    #[test]
+    fn shift_tab_without_ctrl_is_ignored() {
+        assert_eq!(
+            from_key(
+                egui::Modifiers {
+                    shift: true,
+                    ..egui::Modifiers::default()
+                },
+                egui::Key::Tab
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn ctrl_a_is_ignored() {
+        assert_eq!(from_key(ctrl(), egui::Key::A), None);
+    }
+
+    #[test]
+    fn command_r_reloads() {
+        assert_eq!(
+            from_key(egui::Modifiers::COMMAND, egui::Key::R),
+            Some(Action::Reload)
+        );
+    }
+
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(800.0, 600.0),
+            )),
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn run_from_egui(input: egui::RawInput) -> Option<Action> {
+        let ctx = egui::Context::default();
+        let found = std::cell::Cell::new(None);
+        let mut output = ctx.run_pass(input, |ctx| {
+            found.set(from_egui(ctx));
+        });
+        output.textures_delta.clear();
+        found.get()
+    }
+
+    #[test]
+    fn from_egui_reads_event() {
+        assert_eq!(
+            run_from_egui(key_event(egui::Key::T, egui::Modifiers::CTRL)),
+            Some(Action::NewTab)
+        );
+    }
+
+    #[test]
+    fn from_egui_ignores_release() {
+        let mut released = key_event(egui::Key::T, egui::Modifiers::CTRL);
+        if let Some(egui::Event::Key { pressed, .. }) = released.events.first_mut() {
+            *pressed = false;
+        }
+        assert_eq!(run_from_egui(released), None);
+    }
+
+    #[test]
+    fn from_egui_takes_first_shortcut_of_the_frame() {
+        let mut input = key_event(egui::Key::T, egui::Modifiers::CTRL);
+        input.events.push(egui::Event::Key {
+            key: egui::Key::W,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        });
+        // A segunda tecla na mesma passada vira repeat: só a primeira conta.
+        assert_eq!(run_from_egui(input), Some(Action::NewTab));
     }
 }

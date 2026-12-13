@@ -166,11 +166,7 @@ impl FerriteApp {
 
     fn update_title(&mut self, ctx: &egui::Context) {
         let active = self.browser.active_title();
-        let title = if active == "Ferrite" {
-            "Ferrite".to_string()
-        } else {
-            format!("{active} - Ferrite")
-        };
+        let title = window_title(&active);
 
         if title != self.window_title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
@@ -310,6 +306,15 @@ fn shortcut_action(action: shortcuts::Action) -> UiAction {
     }
 }
 
+/// Título da janela: "Ferrite" enquanto a aba ativa não tem título.
+pub(crate) fn window_title(active: &str) -> String {
+    if active == "Ferrite" {
+        "Ferrite".to_string()
+    } else {
+        format!("{active} - Ferrite")
+    }
+}
+
 fn webview_bounds(ctx: &egui::Context, toolbar_bottom: f32) -> Rect {
     let content = ctx.content_rect();
     // `zoom_factor()` é só o zoom do egui (1.0); `pixels_per_point()` inclui a
@@ -342,4 +347,62 @@ fn configure_style(ctx: &egui::Context) {
         style.spacing.button_padding = egui::vec2(6.0, 2.0);
         style.spacing.interact_size.y = 20.0;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_title_marks_page_name() {
+        assert_eq!(window_title("Ferrite"), "Ferrite");
+        assert_eq!(window_title("example.com"), "example.com - Ferrite");
+    }
+
+    /// Entrada headless: tela 800x600 em pontos, escala 2.0 do monitor.
+    fn screen_input() -> egui::RawInput {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        input.viewports.insert(
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                native_pixels_per_point: Some(2.0),
+                ..Default::default()
+            },
+        );
+        input
+    }
+
+    #[test]
+    fn webview_bounds_skips_toolbar_and_scales() {
+        let ctx = egui::Context::default();
+        let bounds = {
+            let bounds = std::cell::Cell::new(Rect::default());
+            let mut output = ctx.run_pass(screen_input(), |ctx| {
+                bounds.set(webview_bounds(ctx, 70.0));
+            });
+            output.textures_delta.clear();
+            bounds.get()
+        };
+
+        match bounds.position {
+            wry::dpi::Position::Logical(pos) => {
+                assert_eq!(pos.x, 0.0);
+                assert_eq!(pos.y, 140.0);
+            }
+            other => panic!("expected logical position, got {other:?}"),
+        }
+        match bounds.size {
+            wry::dpi::Size::Logical(size) => {
+                assert_eq!(size.width, 1600.0);
+                assert_eq!(size.height, 1060.0);
+            }
+            other => panic!("expected logical size, got {other:?}"),
+        }
+    }
 }

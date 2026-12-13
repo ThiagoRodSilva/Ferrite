@@ -33,10 +33,15 @@ impl Tab {
         if !title.is_empty() {
             return title.to_string();
         }
-        if let Some(host) = host_of(&self.url) {
-            return host.to_string();
-        }
-        "New Tab".to_string()
+        fallback_title(&self.url)
+    }
+}
+
+/// Título de aba sem título carregado: o host da URL ou "New Tab".
+fn fallback_title(url: &str) -> String {
+    match host_of(url) {
+        Some(host) => host.to_string(),
+        None => "New Tab".to_string(),
     }
 }
 
@@ -234,19 +239,12 @@ impl Browser {
         }
     }
 
+    /// Novo `active` depois de remover a aba `index` de `len` abas.
+    /// `None` se o índice não existe (nada é removido).
     pub fn close_tab(&mut self, index: usize) {
-        if index >= self.tabs.len() {
-            return;
-        }
-
-        self.tabs.remove(index);
-
-        if self.tabs.is_empty() {
-            self.active = 0;
-        } else if self.active > index {
-            self.active -= 1;
-        } else if self.active >= self.tabs.len() {
-            self.active = self.tabs.len() - 1;
+        if let Some(active) = close_index(self.tabs.len(), self.active, index) {
+            self.tabs.remove(index);
+            self.active = active;
         }
     }
 
@@ -335,6 +333,25 @@ impl Browser {
     }
 }
 
+/// Novo `active` depois de remover a aba `index` de `len` abas.
+/// `None` se o índice não existe (nada é removido).
+fn close_index(len: usize, active: usize, index: usize) -> Option<usize> {
+    if index >= len {
+        return None;
+    }
+
+    let remaining = len - 1;
+    Some(if remaining == 0 {
+        0
+    } else if active > index {
+        active - 1
+    } else if active >= remaining {
+        remaining - 1
+    } else {
+        active
+    })
+}
+
 fn data_context() -> (WebContext, Option<String>) {
     let data_dir = dirs::data_local_dir()
         .or_else(dirs::data_dir)
@@ -359,5 +376,54 @@ fn data_context() -> (WebContext, Option<String>) {
             WebContext::default(),
             Some("diretório de dados indisponível; usando o padrão do WebView2".to_string()),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_out_of_range_is_noop() {
+        assert_eq!(close_index(3, 1, 3), None);
+        assert_eq!(close_index(0, 0, 0), None);
+    }
+
+    #[test]
+    fn close_only_tab_resets_active() {
+        assert_eq!(close_index(1, 0, 0), Some(0));
+    }
+
+    #[test]
+    fn close_tab_before_active_shifts_active() {
+        assert_eq!(close_index(3, 2, 0), Some(1));
+        assert_eq!(close_index(4, 2, 1), Some(1));
+    }
+
+    #[test]
+    fn close_active_tab_keeps_position() {
+        assert_eq!(close_index(3, 1, 1), Some(1));
+    }
+
+    #[test]
+    fn close_tab_after_active_keeps_active() {
+        assert_eq!(close_index(3, 0, 2), Some(0));
+    }
+
+    #[test]
+    fn close_last_of_two_active_first() {
+        assert_eq!(close_index(2, 0, 1), Some(0));
+    }
+
+    #[test]
+    fn fallback_title_uses_host() {
+        assert_eq!(fallback_title("https://example.com/x?y"), "example.com");
+        assert_eq!(fallback_title("about:blank"), "about:blank");
+    }
+
+    #[test]
+    fn fallback_title_without_host_is_new_tab() {
+        assert_eq!(fallback_title("https://"), "New Tab");
+        assert_eq!(fallback_title(""), "New Tab");
     }
 }
