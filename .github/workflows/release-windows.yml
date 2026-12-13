@@ -2,11 +2,7 @@ name: release-windows
 
 on:
   push:
-    tags:
-      - "v*"
-    branches: [Master, master, main]
-  pull_request:
-  
+    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
@@ -23,176 +19,118 @@ jobs:
           - target: x86_64-pc-windows-msvc
             arch: amd64
             artifact: ferrite-windows-x86_64
-            run_tests: true
+            smoke: true
           - target: aarch64-pc-windows-msvc
             arch: amd64_arm64
             artifact: ferrite-windows-arm64
-            run_tests: false
-
+            smoke: false
     steps:
       - uses: actions/checkout@v4
-
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: ${{ matrix.arch }}
-
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
-
       - name: Test
-        if: matrix.run_tests
+        if: matrix.smoke
         run: cargo test --locked --target ${{ matrix.target }}
-
       - name: Build
         run: cargo build --locked --release --target ${{ matrix.target }}
-
-      - name: Build debug for diagnostics
-        if: matrix.run_tests
+      # debug tem console: o smoke test depende do stderr para diagnosticar
+      - name: Build debug for smoke test
+        if: matrix.smoke
         run: cargo build --locked --target ${{ matrix.target }}
-
       - name: Smoke test startup
-        if: matrix.run_tests
+        if: matrix.smoke
         shell: pwsh
         run: |
-          $code = 'using System;
+          $code = @'
+          using System;
           using System.Collections.Generic;
           using System.Runtime.InteropServices;
           using System.Text;
           public static class FerriteProbe {
             private delegate bool EnumChildProc(IntPtr hWnd, IntPtr lParam);
             [DllImport("user32.dll")] private static extern bool EnumChildWindows(IntPtr hWnd, EnumChildProc proc, IntPtr lParam);
-            [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hWnd);
             [DllImport("user32.dll")] private static extern int GetClassName(IntPtr hWnd, StringBuilder name, int max);
+            [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hWnd);
             [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hWnd, out WinRect rect);
-            [StructLayout(LayoutKind.Sequential)] public struct WinRect { public int Left; public int Top; public int Right; public int Bottom; }
-            private static readonly List<IntPtr> found = new List<IntPtr>();
-            public static List<IntPtr> Children(IntPtr parent) {
-              found.Clear();
-              EnumChildWindows(parent, delegate (IntPtr h, IntPtr l) { found.Add(h); return true; }, IntPtr.Zero);
+            [StructLayout(LayoutKind.Sequential)] public struct WinRect { public int Left, Top, Right, Bottom; }
+            public static IntPtr FindWebView(IntPtr parent) {
+              IntPtr found = IntPtr.Zero;
+              EnumChildWindows(parent, delegate (IntPtr h, IntPtr l) {
+                var name = new StringBuilder(256);
+                GetClassName(h, name, name.Capacity);
+                if (name.ToString() == "WRY_WEBVIEW" && IsWindowVisible(h)) { found = h; return false; }
+                return true;
+              }, IntPtr.Zero);
               return found;
             }
-            public static string Class(IntPtr h) { var b = new StringBuilder(256); GetClassName(h, b, 256); return b.ToString(); }
-            public static bool Visible(IntPtr h) { return IsWindowVisible(h); }
-            public static WinRect Bounds(IntPtr h) { WinRect r; GetWindowRect(h, out r); return r; }
+            public static WinRect Bounds(IntPtr hWnd) { GetWindowRect(hWnd, out WinRect r); return r; }
           }
-          '
+          '@
           Add-Type -TypeDefinition $code
 
-          $releaseExe = Resolve-Path "target/${{ matrix.target }}/release/ferrite.exe"
-          $debugExe = Resolve-Path "target/${{ matrix.target }}/debug/ferrite.exe"
-          $logPath = Join-Path $env:LOCALAPPDATA "Ferrite\ferrite.log"
-          $stderrPath = "${{ runner.temp }}\ferrite-stderr.txt"
-          Remove-Item $logPath -ErrorAction SilentlyContinue
-          Remove-Item $stderrPath -ErrorAction SilentlyContinue
+          $exe = "target/${{ matrix.target }}/debug/ferrite.exe"
+          if (-not (Test-Path $exe)) { throw "ferrite.exe debug nao existe: $exe" }
 
-          function Show-Diag($why) {
-            $stderrText = ""
-            if (Test-Path $stderrPath) { $stderrText = Get-Content $stderrPath -Raw }
-            if ($stderrText -match "egui_glow requires opengl" -or $stderrText -match "PainterError") {
-              Write-Host "::warning::runner sem OpenGL 2.0+ (egui_glow): smoke test de GUI ignorado"
-              Write-Host "release: $releaseExit"
-              exit 0
-            }
-            $logText = ""
-            if (Test-Path $logPath) { $logText = Get-Content $logPath -Raw }
-            Write-Host "---- stderr ----"
-            Write-Host $stderrText
-            Write-Host "---- ferrite.log ----"
-            Write-Host $logText
-            Write-Host "---- release: $releaseExit ----"
-            throw "$why. stderr: $stderrText | log: $logText"
-          }
+          $logPath = Join-Path $env:LOCALAPPDATA "Ferrite\ferrite.log"
+          Remove-Item $logPath -ErrorAction SilentlyContinue
 
           # WebView2 deixa processos filhos que seguram a pasta de dados
           function Stop-Tree($id) {
             taskkill /PID $id /T /F 2>$null | Out-Null
             Get-Process -Name "msedgewebview2" -ErrorAction SilentlyContinue |
-              Stop-Process -Force -ErrorAction SilentlyContinue
+              Stop-Process -Force
           }
 
-          # 1) release precisa continuar vivo
-          $release = Start-Process -FilePath $releaseExe -PassThru
-          Start-Sleep -Seconds 12
-          if ($release.HasExited -and $release.ExitCode -eq 1) {
-            # Runner headless nao tem contexto OpenGL 2.0+, o GL do eframe
-            # aborta antes de criar qualquer janela: nao e regressao do app.
-            Write-Host "::warning::release saiu com codigo 1 (provável falta de OpenGL no runner); verificando com o debug"
-          }
-          $releaseExit = if ($release.HasExited) { "saiu com codigo $($release.ExitCode)" } else { "vivo" }
-          Stop-Tree $release.Id
-
-          # 2) debug tem console: a mensagem de erro aparece no stderr
-          $process = Start-Process -FilePath $debugExe -PassThru -RedirectStandardError $stderrPath -NoNewWindow
+          $stderrPath = "$env:RUNNER_TEMP\ferrite-stderr.txt"
+          $process = Start-Process -FilePath $exe -PassThru -RedirectStandardError $stderrPath -NoNewWindow
           $main = [IntPtr]::Zero
-          for ($i = 0; $i -lt 30 -and $main -eq [IntPtr]::Zero; $i++) {
-            Start-Sleep -Seconds 1
-            $process.Refresh()
-            if ($process.HasExited) {
-              Stop-Tree $process.Id
-              Show-Diag "Ferrite debug saiu com codigo $($process.ExitCode)"
-            }
-            $main = $process.MainWindowHandle
-          }
-          if ($main -eq [IntPtr]::Zero) {
-            Stop-Tree $process.Id
-            Show-Diag "Ferrite debug abriu nenhuma janela em 30s"
-          }
-
           $view = $null
           for ($i = 0; $i -lt 20 -and $view -eq $null; $i++) {
             Start-Sleep -Seconds 1
-            foreach ($child in [FerriteProbe]::Children($main)) {
-              if ([FerriteProbe]::Class($child) -eq "WRY_WEBVIEW") { $view = $child; break }
-            }
+            $process.Refresh()
+            if ($process.HasExited) { break }
+            $main = $process.MainWindowHandle
+            if ($main -ne [IntPtr]::Zero) { $view = [FerriteProbe]::FindWebView($main) }
           }
-
-          $stderrText = ""
-          if (Test-Path $stderrPath) { $stderrText = Get-Content $stderrPath -Raw }
-          Copy-Item $stderrPath "${{ runner.temp }}\ferrite-stderr.txt" -Force
-          if (Test-Path $logPath) { Copy-Item $logPath "${{ runner.temp }}\ferrite.log" -Force }
           Stop-Tree $process.Id
 
-          if ($view -eq $null) {
-            Show-Diag "Janela WRY_WEBVIEW nao existe: a WebView nao foi criada"
-          }
-          if (-not [FerriteProbe]::Visible($view)) {
-            Show-Diag "Janela WRY_WEBVIEW esta oculta"
-          }
+          $stderr = ""
+          if (Test-Path $stderrPath) { $stderr = Get-Content $stderrPath -Raw }
+          $log = ""
+          if (Test-Path $logPath) { $log = Get-Content $logPath -Raw }
 
-          $mainRect = [FerriteProbe]::Bounds($main)
+          # Runner sem OpenGL 2.0+ (egui_glow): nao e regressao do app
+          if ($process.HasExited -and $stderr -match "egui_glow requires opengl") {
+            Write-Host "::warning::runner sem OpenGL (egui_glow): smoke test ignorado"
+            exit 0
+          }
+          if ($process.HasExited) { throw "Ferrite saiu com codigo $($process.ExitCode). stderr: $stderr | log: $log" }
+          if ($main -eq [IntPtr]::Zero) { throw "Ferrite nao abriu janela em 20s. stderr: $stderr | log: $log" }
+          if ($view -eq $null) { throw "Janela WRY_WEBVIEW nao existe: WebView nao foi criada. log: $log" }
+
           $viewRect = [FerriteProbe]::Bounds($view)
+          $mainRect = [FerriteProbe]::Bounds($main)
+          $offset = $viewRect.Top - $mainRect.Top
           $width = $viewRect.Right - $viewRect.Left
           $height = $viewRect.Bottom - $viewRect.Top
-          Write-Host "release: $releaseExit"
-          Write-Host "WRY_WEBVIEW left=$($viewRect.Left) top=$($viewRect.Top) w=$width h=$height"
-          Write-Host "main left=$($mainRect.Left) top=$($mainRect.Top) w=$($mainRect.Right - $mainRect.Left)"
-          Write-Host "---- stderr ----"
-          Write-Host $stderrText
-
-          if ($width -le 0 -or $height -le 0) {
-            Show-Diag "WebView com tamanho zero ($width x $height)"
-          }
-          if (($viewRect.Top - $mainRect.Top) -lt 40) {
-            Show-Diag "WebView cobre a barra (offset $($viewRect.Top - $mainRect.Top))"
-          }
-          if (($viewRect.Bottom - $mainRect.Bottom) -lt -4) {
-            Show-Diag "WebView maior que a janela"
-          }
-
-
+          Write-Host "WRY_WEBVIEW offset=$offset ${width}x$height"
+          if ($width -le 0 -or $height -le 0) { throw "WebView com tamanho zero ($width x $height). log: $log" }
+          if ($offset -lt 40) { throw "WebView cobre a barra (offset $offset). log: $log" }
+          if (($viewRect.Bottom - $mainRect.Bottom) -lt -4) { throw "WebView maior que a janela. log: $log" }
       - name: Package
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/ferrite.exe" "dist/ferrite.exe"
           Copy-Item "README.md" "dist/README.md"
-          Compress-Archive -Path "dist/*" -DestinationPath "${{ matrix.artifact }}.zip" -Force
-
+          Compress-Archive -Path "dist/*" -DestinationPath "${{ matrix.artifact }}.zip"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
@@ -208,9 +146,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: release
-          merge-multiple: true
-
+          merge-multiple-files: true
       - uses: softprops/action-gh-release@v2
         with:
-          files: release/*.zip
+          files: release/*
           generate_release_notes: true
