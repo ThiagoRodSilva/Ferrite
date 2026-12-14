@@ -2,9 +2,9 @@ name: release-windows
 
 on:
   push:
-    tags: ["latest"]
-    # refs são case-sensitive: a branch principal aqui é "Master".
-    branches: [Master, master, main]
+    # refs são case-sensitive: só o push na branch "Master" dispara o workflow.
+    # Tags não disparam nada: a publicação existe apenas via push na Master.
+    branches: [Master]
 
 permissions:
   contents: write
@@ -140,8 +140,8 @@ jobs:
 
   release:
     name: release
-    # publica só em tag; push na Master apenas builda e sobe artifacts
-    if: startsWith(github.ref, 'refs/tags/')
+    # publica só em push na Master; tags e branches master/main não disparam o workflow
+    if: github.ref == 'refs/heads/Master'
     needs: build
     runs-on: ubuntu-latest
     steps:
@@ -152,4 +152,7 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: release/*
+          # tag móvel: cada push na Master reaponta a "latest" para o novo release
+          tag_name: latest
+          target_commitish: ${{ github.sha }}
           generate_release_notes: true
