@@ -15,7 +15,7 @@ use std::{
 };
 
 use eframe::egui;
-use wry::dpi::{LogicalPosition, LogicalSize};
+use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::Rect;
 
 use browser::Browser;
@@ -317,8 +317,10 @@ pub(crate) fn window_title(active: &str) -> String {
 
 fn webview_bounds(ctx: &egui::Context, toolbar_bottom: f32) -> Rect {
     let content = ctx.content_rect();
-    // `zoom_factor()` é só o zoom do egui (1.0); `pixels_per_point()` inclui a
-    // escala do monitor, que é o que a wry espera para converter lógico->físico.
+    // `content_rect()` e `toolbar_bottom` estão em pontos lógicos do egui.
+    // `pixels_per_point()` inclui a escala do monitor; a conversão para pixels
+    // físicos acontece aqui porque a wry trata `Physical` como valor final e
+    // não reaplica a escala do HWND.
     let scale = ctx.pixels_per_point();
 
     let left = content.min.x * scale;
@@ -327,8 +329,12 @@ fn webview_bounds(ctx: &egui::Context, toolbar_bottom: f32) -> Rect {
     let width = content.width() * scale;
 
     Rect {
-        position: LogicalPosition::new(left, top).into(),
-        size: LogicalSize::new(width.max(0.0), (bottom - top).max(0.0)).into(),
+        position: PhysicalPosition::new(left.round() as i32, top.round() as i32).into(),
+        size: PhysicalSize::new(
+            width.max(0.0).round() as u32,
+            (bottom - top).max(0.0).round() as u32,
+        )
+        .into(),
     }
 }
 
@@ -391,18 +397,18 @@ mod tests {
         };
 
         match bounds.position {
-            wry::dpi::Position::Logical(pos) => {
-                assert_eq!(pos.x, 0.0);
-                assert_eq!(pos.y, 140.0);
+            wry::dpi::Position::Physical(pos) => {
+                assert_eq!(pos.x, 0);
+                assert_eq!(pos.y, 140);
             }
-            other => panic!("expected logical position, got {other:?}"),
+            other => panic!("expected physical position, got {other:?}"),
         }
         match bounds.size {
-            wry::dpi::Size::Logical(size) => {
-                assert_eq!(size.width, 1600.0);
-                assert_eq!(size.height, 1060.0);
+            wry::dpi::Size::Physical(size) => {
+                assert_eq!(size.width, 1600);
+                assert_eq!(size.height, 1060);
             }
-            other => panic!("expected logical size, got {other:?}"),
+            other => panic!("expected physical size, got {other:?}"),
         }
     }
 }
