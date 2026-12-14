@@ -7,6 +7,8 @@ use std::{
 };
 
 use eframe::egui;
+#[cfg(target_os = "windows")]
+use wry::WebViewBuilderExtWindows as _;
 use wry::{Rect, WebContext, WebView, WebViewBuilder};
 
 use crate::log_line;
@@ -49,6 +51,19 @@ fn host_of(url: &str) -> Option<&str> {
     let rest = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
     let host = rest.split(['/', '?', '#']).next()?;
     (!host.is_empty()).then_some(host)
+}
+
+/// Args extra do WebView2 no Windows.
+///
+/// A WebView2 compõe a janela filha via DirectComposition quando
+/// `RemoveRedirectionBitmap` está ativo (padrão nas versões recentes do
+/// runtime): sobre o canvas OpenGL do `egui_glow` a janela `WRY_WEBVIEW`
+/// não aparece, e a página fica só atrás do `CentralPanel` opaco.
+/// `with_additional_browser_args` **substitui** os defaults da wry, então
+/// eles são repetidos aqui.
+#[cfg(target_os = "windows")]
+fn windows_webview_browser_args() -> &'static str {
+    "--disable-features=RemoveRedirectionBitmap,msWebOOUI,msPdfOOUI,msSmartScreenProtection"
 }
 
 pub struct Browser {
@@ -218,6 +233,9 @@ impl Browser {
                 }
             });
 
+        #[cfg(target_os = "windows")]
+        let builder = builder.with_additional_browser_args(windows_webview_browser_args());
+
         match builder.build_as_child(frame) {
             Ok(webview) => {
                 self.tabs.push(Tab {
@@ -326,11 +344,30 @@ impl Browser {
                 tab.visible = should_show;
                 log_line(&format!("aba {} visivel={should_show}", tab.id));
             }
+            let actual = tab.webview.bounds().ok();
+            if !should_reapply_bounds(self.last_bounds, actual, bounds) {
+                continue;
+            }
             if let Err(err) = tab.webview.set_bounds(bounds) {
                 log_line(&format!("aba {} set_bounds falhou: {err}", tab.id));
             }
         }
     }
+}
+
+/// Decide se `set_bounds` precisa ser reenviado.
+///
+/// A wry redefine os bounds da janela filha no `WM_SIZE` do pai
+/// (`resize_to_parent` em `webview2/mod.rs`), então cachear só o último
+/// valor pedido não basta: depois de um resize o retângulo real pode
+/// divergir do desejado. Chamar `set_bounds` em todo frame ocioso, por outro
+/// lado, só queima `SetWindowPos` sem necessidade.
+fn should_reapply_bounds(
+    last_bounds: Option<Rect>,
+    actual_bounds: Option<Rect>,
+    desired: Rect,
+) -> bool {
+    last_bounds != Some(desired) || actual_bounds != Some(desired)
 }
 
 /// Novo `active` depois de remover a aba `index` de `len` abas.
@@ -382,6 +419,55 @@ fn data_context() -> (WebContext, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Retângulo desejado, em pixels físicos, como `webview_bounds` devolve.
+    fn sample_rect() -> Rect {
+        Rect {
+            position: wry::dpi::PhysicalPosition::new(0, 140).into(),
+            size: wry::dpi::PhysicalSize::new(1600, 720).into(),
+        }
+    }
+
+    /// Retângulo que a wry impõe no `WM_SIZE`: a área cliente inteira, sem
+    /// descontar a barra superior.
+    fn parent_rect() -> Rect {
+        Rect {
+            position: wry::dpi::PhysicalPosition::new(0, 0).into(),
+            size: wry::dpi::PhysicalSize::new(1600, 840).into(),
+        }
+    }
+
+    #[test]
+    fn skips_redundant_set_bounds_when_desired_matches_actual() {
+        let desired = sample_rect();
+        assert!(!should_reapply_bounds(
+            Some(desired),
+            Some(desired),
+            desired
+        ));
+    }
+
+    #[test]
+    fn reapplies_bounds_when_wry_resets_actual_bounds_after_resize() {
+        let desired = sample_rect();
+        let reset = parent_rect();
+        assert!(should_reapply_bounds(Some(desired), Some(reset), desired));
+        // Primeiro frame: nada aplicado ainda.
+        assert!(should_reapply_bounds(None, Some(desired), desired));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_args_disable_remove_redirection_bitmap() {
+        let args = windows_webview_browser_args();
+        assert!(args.contains("--disable-features="), "{args}");
+        assert!(args.contains("RemoveRedirectionBitmap"), "{args}");
+        // Defaults da wry, que `with_additional_browser_args` substitui.
+        assert!(
+            args.contains("msWebOOUI,msPdfOOUI,msSmartScreenProtection"),
+            "{args}"
+        );
+    }
 
     #[test]
     fn close_out_of_range_is_noop() {
