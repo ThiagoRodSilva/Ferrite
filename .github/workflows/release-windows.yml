@@ -9,10 +9,15 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: ferrite-release
+  cancel-in-progress: false
+
 jobs:
   build:
     name: build-${{ matrix.target }}
     runs-on: windows-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -144,14 +149,17 @@ jobs:
     if: github.ref == 'refs/heads/Master'
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: release
-          merge-multiple-files: true
+          merge-multiple: true
       - uses: softprops/action-gh-release@v2
         with:
           files: release/*
+          fail_on_unmatched_files: true
+          overwrite_files: true
           # tag móvel: cada push na Master reaponta a "latest" para o novo release
           tag_name: latest
           target_commitish: ${{ github.sha }}
