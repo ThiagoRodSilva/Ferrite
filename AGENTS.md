@@ -46,10 +46,12 @@ Rust 1.92+ (`rust-version` no `Cargo.toml`).
 ## CI (fonte da verdade quando divergir do README)
 
 - `ci.yml`: em push e PR, ubuntu-latest, `cargo fmt --check` e `cargo test --locked`.
-- `release-windows.yml`: roda em push nas branches `Master`/`master`/`main` e na tag
-  `latest`. Build x86_64 + aarch64 (cross `amd64_arm64`); `cargo test --locked` só no
-  x64; smoke test starta o app e procura a janela `WRY_WEBVIEW`; publica release só
-  em tag. O README ainda fala em tag `v*` — o workflow é o que vale: `latest`.
+- `release-windows.yml`: roda só em push na branch `Master`. Build x86_64 + aarch64
+  (cross `amd64_arm64`); `cargo test --locked` só no x64; smoke test starta o app e
+  procura a janela `WRY_WEBVIEW`; o job `release` (`needs: build`, condição
+  `github.ref == 'refs/heads/Master'`) publica os zips na tag móvel `latest` com
+  `softprops/action-gh-release`. Tags e branches `master`/`main` não disparam nada.
+  O README ainda fala em tag `v*` e `workflow_dispatch` — o workflow é o que vale.
 - A branch principal é `Master` (os gatilhos são case-sensitive).
 
 ## Layout
