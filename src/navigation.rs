@@ -2,8 +2,19 @@
 
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 
-pub const HOME_URL: &str = "https://duckduckgo.com/";
-const SEARCH_PREFIX: &str = "https://duckduckgo.com/?q=";
+pub const HOME_URL: &str = "https://lite.duckduckgo.com/lite/";
+/// Busca padrão: HTML sem JS, que a engine Rust pura renderiza bem.
+const SEARCH_PREFIX: &str = "https://lite.duckduckgo.com/lite/?q=";
+
+/// Prefixo de busca: `FERRITE_SEARCH_URL` sobrescreve o padrão.
+///
+/// shortcut: o valor é usado como prefixo tal qual — deve terminar em `?q=`.
+pub fn search_prefix() -> String {
+    match std::env::var("FERRITE_SEARCH_URL") {
+        Ok(url) if !url.is_empty() => url,
+        _ => SEARCH_PREFIX.to_string(),
+    }
+}
 const SCHEMES: [&str; 6] = [
     "http://",
     "https://",
@@ -16,7 +27,7 @@ const SCHEMES: [&str; 6] = [
 /// Transforma o texto digitado em uma URL navegável.
 ///
 /// Entrada vazia abre a home. URL com esquema conhecido passa direto.
-/// Host plausível recebe `https://`. Qualquer outra coisa vira busca no DuckDuckGo.
+/// Host plausível recebe `https://`. Qualquer outra coisa vira busca.
 pub fn resolve(input: &str) -> String {
     let input = input.trim();
     if input.is_empty() {
@@ -32,7 +43,7 @@ pub fn resolve(input: &str) -> String {
     }
 
     let query = utf8_percent_encode(input, NON_ALPHANUMERIC);
-    format!("{SEARCH_PREFIX}{query}")
+    format!("{}{query}", search_prefix())
 }
 
 fn has_known_scheme(input: &str) -> bool {
@@ -90,6 +101,12 @@ mod tests {
     }
 
     #[test]
+    fn search_prefix_defaults_to_ddg_lite() {
+        // `FERRITE_SEARCH_URL` não definida no ambiente de teste.
+        assert_eq!(search_prefix(), "https://lite.duckduckgo.com/lite/?q=");
+    }
+
+    #[test]
     fn keeps_known_scheme() {
         assert_eq!(
             resolve("https://example.com/a?b=1"),
@@ -114,23 +131,26 @@ mod tests {
 
     #[test]
     fn plain_text_searches() {
-        assert_eq!(resolve("rust"), "https://duckduckgo.com/?q=rust");
+        assert_eq!(resolve("rust"), "https://lite.duckduckgo.com/lite/?q=rust");
         assert_eq!(
             resolve("rust lang"),
-            "https://duckduckgo.com/?q=rust%20lang"
+            "https://lite.duckduckgo.com/lite/?q=rust%20lang"
         );
     }
 
     #[test]
     fn single_label_host_searches() {
-        assert_eq!(resolve("intranet"), "https://duckduckgo.com/?q=intranet");
+        assert_eq!(
+            resolve("intranet"),
+            "https://lite.duckduckgo.com/lite/?q=intranet"
+        );
     }
 
     #[test]
     fn unknown_scheme_searches() {
         assert_eq!(
             resolve("ftp://example.com"),
-            "https://duckduckgo.com/?q=ftp%3A%2F%2Fexample%2Ecom"
+            "https://lite.duckduckgo.com/lite/?q=ftp%3A%2F%2Fexample%2Ecom"
         );
     }
 
@@ -138,7 +158,7 @@ mod tests {
     fn short_tld_searches() {
         assert_eq!(
             resolve("example.c"),
-            "https://duckduckgo.com/?q=example%2Ec"
+            "https://lite.duckduckgo.com/lite/?q=example%2Ec"
         );
     }
 
@@ -146,7 +166,7 @@ mod tests {
     fn non_numeric_port_searches() {
         assert_eq!(
             resolve("example.com:80x"),
-            "https://duckduckgo.com/?q=example%2Ecom%3A80x"
+            "https://lite.duckduckgo.com/lite/?q=example%2Ecom%3A80x"
         );
     }
 
@@ -167,6 +187,9 @@ mod tests {
 
     #[test]
     fn query_is_escaped() {
-        assert_eq!(resolve("a&b=c"), "https://duckduckgo.com/?q=a%26b%3Dc");
+        assert_eq!(
+            resolve("a&b=c"),
+            "https://lite.duckduckgo.com/lite/?q=a%26b%3Dc"
+        );
     }
 }

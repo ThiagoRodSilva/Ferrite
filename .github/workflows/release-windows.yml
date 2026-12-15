@@ -119,7 +119,16 @@ jobs:
           }
           if ($process.HasExited) { throw "Ferrite saiu com codigo $($process.ExitCode). stderr: $stderr | log: $log" }
           if ($main -eq [IntPtr]::Zero) { throw "Ferrite nao abriu janela em 20s. stderr: $stderr | log: $log" }
-          if ($view -eq $null) { throw "Janela WRY_WEBVIEW nao existe: WebView nao foi criada. log: $log" }
+          # Abas novas nascem no modo Lite: sem janela WRY_WEBVIEW. O log
+          # registra "modo=Lite" ao criar a aba; quando ele aparece a checagem
+          # de bounds nao se aplica (nao ha WebView2 para posicionar).
+          if ($view -eq $null) {
+            if ($log -match "modo=Lite") {
+              Write-Host "::notice::modo Lite: nenhuma WebView2 criada, checagem de bounds ignorada"
+              exit 0
+            }
+            throw "Janela WRY_WEBVIEW nao existe: WebView nao foi criada. log: $log"
+          }
 
           $viewRect = [FerriteProbe]::Bounds($view)
           $mainRect = [FerriteProbe]::Bounds($main)

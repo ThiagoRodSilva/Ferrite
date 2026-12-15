@@ -4,6 +4,7 @@
 )]
 
 mod browser;
+mod engine;
 mod navigation;
 mod shortcuts;
 mod ui;
@@ -18,7 +19,7 @@ use eframe::egui;
 use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::Rect;
 
-use browser::Browser;
+use browser::{Browser, TabMode};
 use ui::{ToolbarResponse, UiAction};
 
 const LOG_NAME: &str = "ferrite.log";
@@ -115,7 +116,7 @@ impl FerriteApp {
             UiAction::NewTab => {
                 if self
                     .browser
-                    .open_tab(frame, bounds, navigation::HOME_URL, ctx)
+                    .open_tab(frame, bounds, navigation::HOME_URL, ctx, TabMode::Lite)
                 {
                     self.address = self.browser.active_url();
                 }
@@ -124,7 +125,7 @@ impl FerriteApp {
                 self.browser.close_tab(index);
                 if self.browser.tabs().is_empty() {
                     self.browser
-                        .open_tab(frame, bounds, navigation::HOME_URL, ctx);
+                        .open_tab(frame, bounds, navigation::HOME_URL, ctx, TabMode::Lite);
                 }
                 self.address = self.browser.active_url();
             }
@@ -152,6 +153,10 @@ impl FerriteApp {
                 self.browser.load_active(navigation::HOME_URL);
                 self.address = navigation::HOME_URL.to_string();
             }
+            UiAction::ToggleMode => {
+                self.browser.toggle_mode(frame, bounds, ctx);
+                self.address = self.browser.active_url();
+            }
             UiAction::FocusPage => {}
         }
 
@@ -161,6 +166,27 @@ impl FerriteApp {
         });
         self.address_has_focus = false;
         self.browser.focus_active();
+        ctx.request_repaint();
+    }
+
+    fn apply_render_action(
+        &mut self,
+        action: engine::renderer::RenderAction,
+        bounds: Rect,
+        ctx: &egui::Context,
+    ) {
+        match action {
+            engine::renderer::RenderAction::Navigate(url) => {
+                self.browser.load_active(&url);
+                self.address = url;
+            }
+            engine::renderer::RenderAction::Submit(form) => {
+                self.browser.submit_form(form);
+                self.address = self.browser.active_url();
+            }
+        }
+
+        self.browser.apply_bounds(bounds);
         ctx.request_repaint();
     }
 
@@ -179,8 +205,15 @@ impl eframe::App for FerriteApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         // egui só desenha quando acontece algo; o timer mantém o polling e o
-        // log de estado rodando mesmo sem eventos.
-        ctx.request_repaint_after(Duration::from_secs(5));
+        // log de estado rodando mesmo sem eventos. Com carregamento em
+        // andamento o intervalo encurta, para a página aparecer sem esperar
+        // os 5s — o fetch roda em thread e não gera evento nenhum.
+        let idle = if self.browser.is_loading() {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_secs(5)
+        };
+        ctx.request_repaint_after(idle);
 
         let mut actions = self.browser.poll();
         if let Some(action) = shortcuts::from_egui(&ctx) {
@@ -240,7 +273,8 @@ impl eframe::App for FerriteApp {
             self.request_address_focus = false;
 
             if self.browser.tabs().is_empty() {
-                self.browser.open_tab(frame, bounds, &url, &ctx);
+                self.browser
+                    .open_tab(frame, bounds, &url, &ctx, TabMode::Lite);
             } else {
                 self.browser.load_active(&url);
             }
@@ -261,6 +295,13 @@ impl eframe::App for FerriteApp {
         egui::CentralPanel::no_frame()
             .frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(18, 18, 20)))
             .show(ui, |ui| {
+                // Modo Lite: a engine Rust pura desenha a página aqui.
+                if self.browser.active_is_lite() {
+                    if let Some(action) = self.browser.render_lite(ui) {
+                        self.apply_render_action(action, bounds, &ctx);
+                    }
+                    return;
+                }
                 if let Some(error) = self.browser.error() {
                     ui.vertical_centered(|ui| {
                         ui.add_space(60.0);

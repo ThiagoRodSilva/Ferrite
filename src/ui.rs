@@ -21,6 +21,8 @@ pub enum UiAction {
     Forward,
     Reload,
     Home,
+    /// Troca a aba ativa entre a engine Rust pura e a WebView2.
+    ToggleMode,
     FocusPage,
 }
 
@@ -90,6 +92,15 @@ pub fn top_bar(
                 }
                 if ui.small_button("H").on_hover_text("Home").clicked() {
                     action = Some(UiAction::Home);
+                }
+                if ui
+                    .small_button(browser.active_mode_label())
+                    .on_hover_text(
+                        "Modo da aba: engine Rust pura (Lite) ou WebView2. Clique para trocar.",
+                    )
+                    .clicked()
+                {
+                    action = Some(UiAction::ToggleMode);
                 }
 
                 let width = ui.available_width().max(80.0) - 2.0;

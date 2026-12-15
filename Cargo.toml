@@ -16,6 +16,9 @@ eframe = { version = "0.38", default-features = false, features = [
 wry = "0.58"
 dirs = "7"
 percent-encoding = "2"
+ureq = { version = "2.10", default-features = false, features = ["native-tls"] }
+scraper = "0.20"
+url = "2.5"
 
 [profile.release]
 opt-level = "z"

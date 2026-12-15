@@ -3,7 +3,10 @@
 use std::{
     collections::VecDeque,
     fs,
-    sync::{Arc, Mutex},
+    sync::{
+        mpsc::{self, TryRecvError},
+        Arc, Mutex,
+    },
 };
 
 use eframe::egui;
@@ -11,8 +14,11 @@ use eframe::egui;
 use wry::WebViewBuilderExtWindows as _;
 use wry::{Rect, WebContext, WebView, WebViewBuilder};
 
+use crate::engine::{self, renderer};
 use crate::log_line;
 use crate::{navigation, shortcuts::Action};
+
+const MUTED: egui::Color32 = egui::Color32::from_rgb(150, 150, 155);
 
 #[derive(Debug)]
 enum BrowserEvent {
@@ -21,12 +27,49 @@ enum BrowserEvent {
     Shortcut(Action),
 }
 
+/// Modo de exibição da aba.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabMode {
+    /// Engine Rust pura: baixa o HTML e desenha no egui, sem WebView2.
+    Lite,
+    /// WebView2 nativa.
+    WebView,
+}
+
+impl TabMode {
+    pub fn toggle(self) -> Self {
+        match self {
+            TabMode::Lite => TabMode::WebView,
+            TabMode::WebView => TabMode::Lite,
+        }
+    }
+
+    /// Rótulo do modo, usado no botão da barra e no log.
+    pub fn label(self) -> &'static str {
+        match self {
+            TabMode::Lite => "Lite",
+            TabMode::WebView => "WebView2",
+        }
+    }
+}
+
 pub struct Tab {
     id: u64,
     title: String,
     url: String,
-    webview: WebView,
+    /// `None` no modo Lite: nenhuma janela filha é criada.
+    webview: Option<WebView>,
+    mode: TabMode,
     visible: bool,
+    /// Página interpretada, só no modo Lite.
+    page: Option<engine::dom::ParsedPage>,
+    /// Carregamento em andamento, só no modo Lite.
+    loading: Option<mpsc::Receiver<engine::LoadOutcome>>,
+    /// Mensagem da última falha de rede.
+    error: Option<String>,
+    /// Histórico do modo Lite: voltar e avançar refazem o fetch.
+    history: Vec<String>,
+    history_index: usize,
 }
 
 impl Tab {
@@ -36,6 +79,10 @@ impl Tab {
             return title.to_string();
         }
         fallback_title(&self.url)
+    }
+
+    pub fn mode(&self) -> TabMode {
+        self.mode
     }
 }
 
@@ -123,6 +170,25 @@ impl Browser {
         self.error.as_deref()
     }
 
+    /// `true` quando a aba ativa é desenhada pela engine Rust pura.
+    pub fn active_is_lite(&self) -> bool {
+        self.tabs.get(self.active).map(Tab::mode) == Some(TabMode::Lite)
+    }
+
+    /// `true` quando alguma aba está com carregamento em andamento.
+    pub fn is_loading(&self) -> bool {
+        self.tabs.iter().any(|tab| tab.loading.is_some())
+    }
+
+    /// Rótulo do modo da aba ativa, para o botão da barra.
+    pub fn active_mode_label(&self) -> &'static str {
+        self.tabs
+            .get(self.active)
+            .map(Tab::mode)
+            .unwrap_or(TabMode::Lite)
+            .label()
+    }
+
     /// Resumo do estado das abas, usado pelo log periódico.
     ///
     /// Inclui o retângulo real da janela filha via `bounds()`, para comparar
@@ -133,13 +199,22 @@ impl Browser {
             .tabs
             .iter()
             .map(|tab| {
-                let real = match tab.webview.bounds() {
-                    Ok(rect) => format!("{rect:?}"),
-                    Err(err) => format!("erro={err}"),
+                let real = match tab.webview.as_ref() {
+                    Some(webview) => match webview.bounds() {
+                        Ok(rect) => format!("{rect:?}"),
+                        Err(err) => format!("erro={err}"),
+                    },
+                    None => "sem webview".to_string(),
                 };
                 format!(
-                    "(id={} visivel={} pedido={:?} real={} titulo={:?} url={})",
-                    tab.id, tab.visible, self.last_bounds, real, tab.title, tab.url
+                    "(id={} modo={} visivel={} pedido={:?} real={} titulo={:?} url={})",
+                    tab.id,
+                    tab.mode.label(),
+                    tab.visible,
+                    self.last_bounds,
+                    real,
+                    tab.title,
+                    tab.url
                 )
             })
             .collect();
@@ -147,34 +222,84 @@ impl Browser {
         format!("abas={}", tabs.join(", "))
     }
 
-    /// Lê a fila preenchida pelos callbacks da WebView.
+    /// Lê a fila preenchida pelos callbacks da WebView e recebe as páginas
+    /// carregadas pelas threads do modo Lite.
     pub fn poll(&mut self) -> Vec<Action> {
         let mut actions = Vec::new();
-        let mut queue = self.events.lock().unwrap();
 
-        while let Some(event) = queue.pop_front() {
-            match event {
-                BrowserEvent::Title(id, title) => {
-                    if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
-                        tab.title = title;
+        {
+            let mut queue = self.events.lock().unwrap();
+            while let Some(event) = queue.pop_front() {
+                match event {
+                    BrowserEvent::Title(id, title) => {
+                        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+                            tab.title = title;
+                        }
                     }
-                }
-                BrowserEvent::Url(id, url) => {
-                    if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
-                        tab.url = url;
+                    BrowserEvent::Url(id, url) => {
+                        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+                            tab.url = url;
+                        }
                     }
+                    BrowserEvent::Shortcut(action) => actions.push(action),
                 }
-                BrowserEvent::Shortcut(action) => actions.push(action),
             }
         }
 
+        self.poll_loads();
+
         actions
+    }
+
+    /// Recebe as páginas do modo Lite.
+    ///
+    /// O receptor volta para a aba enquanto a thread ainda não acabou: a UI
+    /// continua perguntando a cada frame.
+    fn poll_loads(&mut self) {
+        for tab in &mut self.tabs {
+            let Some(receiver) = tab.loading.take() else {
+                continue;
+            };
+
+            match receiver.try_recv() {
+                Ok(Ok(page)) => {
+                    let url = page.url.clone();
+                    log_line(&format!(
+                        "aba {} carregou {} ({} blocos)",
+                        tab.id,
+                        url,
+                        page.nodes.len()
+                    ));
+                    tab.url = url.clone();
+                    tab.title = page.title.clone();
+                    tab.page = Some(page);
+                    tab.loading = None;
+                    tab.error = None;
+                    // Redirecionamento: o histórico passa a apontar para a URL
+                    // final, para o Voltar não repetir o salto.
+                    if let Some(entry) = tab.history.get_mut(tab.history_index) {
+                        *entry = url;
+                    }
+                }
+                Ok(Err(err)) => {
+                    log_line(&format!("aba {} falhou: {err}", tab.id));
+                    tab.error = Some(err);
+                    tab.loading = None;
+                }
+                Err(TryRecvError::Empty) => tab.loading = Some(receiver),
+                Err(TryRecvError::Disconnected) => {
+                    log_line(&format!("aba {}: carregamento interrompido", tab.id));
+                    tab.error = Some("o carregamento foi interrompido".to_string());
+                    tab.loading = None;
+                }
+            }
+        }
     }
 
     pub fn ensure_initial_tab(&mut self, frame: &eframe::Frame, bounds: Rect, ctx: &egui::Context) {
         if self.tabs.is_empty() && !self.initial_attempted {
             self.initial_attempted = true;
-            self.open_tab(frame, bounds, navigation::HOME_URL, ctx);
+            self.open_tab(frame, bounds, navigation::HOME_URL, ctx, TabMode::Lite);
         }
     }
 
@@ -185,13 +310,72 @@ impl Browser {
         bounds: Rect,
         url: &str,
         ctx: &egui::Context,
+        mode: TabMode,
     ) -> bool {
         self.error = None;
         let id = self.next_id;
         self.next_id += 1;
 
-        log_line(&format!("abrindo aba {id} url={url} bounds={bounds:?}"));
+        log_line(&format!("abrindo aba {id} url={url} modo={}", mode.label()));
 
+        let tab = match mode {
+            TabMode::Lite => Tab {
+                id,
+                title: String::new(),
+                url: url.to_string(),
+                webview: None,
+                mode,
+                visible: true,
+                page: None,
+                loading: Some(engine::spawn_load(&engine::LoadRequest::Get(
+                    url.to_string(),
+                ))),
+                error: None,
+                history: vec![url.to_string()],
+                history_index: 0,
+            },
+            TabMode::WebView => {
+                let webview = match self.build_webview(frame, bounds, url, id, ctx) {
+                    Ok(webview) => webview,
+                    Err(err) => {
+                        log_line(&format!("aba {id} falhou: {err}"));
+                        self.error = Some(format!("Falha ao criar o WebView: {err}"));
+                        return false;
+                    }
+                };
+
+                Tab {
+                    id,
+                    title: String::new(),
+                    url: url.to_string(),
+                    webview: Some(webview),
+                    mode,
+                    visible: true,
+                    page: None,
+                    loading: None,
+                    error: None,
+                    history: vec![url.to_string()],
+                    history_index: 0,
+                }
+            }
+        };
+
+        self.tabs.push(tab);
+        self.active = self.tabs.len() - 1;
+        log_line(&format!("aba {id} criada (total={})", self.tabs.len()));
+        true
+    }
+
+    /// Cria a WebView2 filha da janela, com navegação, título, IPC e os args
+    /// extras do Windows.
+    fn build_webview(
+        &mut self,
+        frame: &eframe::Frame,
+        bounds: Rect,
+        url: &str,
+        id: u64,
+        ctx: &egui::Context,
+    ) -> Result<WebView, String> {
         let events = self.events.clone();
         let repaint = ctx.clone();
 
@@ -236,25 +420,7 @@ impl Browser {
         #[cfg(target_os = "windows")]
         let builder = builder.with_additional_browser_args(windows_webview_browser_args());
 
-        match builder.build_as_child(frame) {
-            Ok(webview) => {
-                self.tabs.push(Tab {
-                    id,
-                    title: String::new(),
-                    url: url.to_string(),
-                    webview,
-                    visible: true,
-                });
-                self.active = self.tabs.len() - 1;
-                log_line(&format!("aba {id} criada (total={})", self.tabs.len()));
-                true
-            }
-            Err(err) => {
-                log_line(&format!("aba {id} falhou: {err}"));
-                self.error = Some(format!("Falha ao criar o WebView: {err}"));
-                false
-            }
-        }
+        builder.build_as_child(frame).map_err(|err| err.to_string())
     }
 
     /// Novo `active` depois de remover a aba `index` de `len` abas.
@@ -285,44 +451,211 @@ impl Browser {
     }
 
     pub fn load_active(&mut self, url: &str) {
-        if let Some(tab) = self.tabs.get_mut(self.active) {
-            tab.url = url.to_string();
-            log_line(&format!("carregando {} na aba {}", url, tab.id));
-            if let Err(err) = tab.webview.load_url(url) {
-                log_line(&format!("load_url falhou na aba {}: {err}", tab.id));
-                self.error = Some(format!("Falha ao navegar: {err}"));
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        tab.url = url.to_string();
+        let mode = tab.mode;
+        let id = tab.id;
+
+        log_line(&format!(
+            "carregando {url} na aba {id} modo={}",
+            mode.label()
+        ));
+
+        if mode == TabMode::Lite {
+            self.push_history(url);
+            self.start_load(engine::LoadRequest::Get(url.to_string()));
+            return;
+        }
+
+        // WebView2: voltar e avançar são da própria janela filha.
+        let failed = self
+            .webview_active()
+            .and_then(|webview| webview.load_url(url).err());
+        if let Some(err) = failed {
+            log_line(&format!("load_url falhou na aba {id}: {err}"));
+            self.error = Some(format!("Falha ao navegar: {err}"));
+        }
+    }
+
+    /// Envia o formulário preenchido na página do modo Lite.
+    pub fn submit_form(&mut self, form: engine::dom::FormSubmit) {
+        self.push_history(&form.action);
+        self.start_load(engine::LoadRequest::Form(form));
+    }
+
+    pub fn reload_active(&mut self) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let url = tab.url.clone();
+
+        if let Some(webview) = self.webview_active() {
+            let _ = webview.reload();
+        } else {
+            self.start_load(engine::LoadRequest::Get(url));
+        }
+    }
+
+    /// Voltar: no modo Lite refaz o fetch da entrada anterior do histórico.
+    pub fn back(&mut self) {
+        if !self.history_step(-1) {
+            if let Some(webview) = self.webview_active() {
+                let _ = webview.go_back();
             }
         }
     }
 
-    pub fn reload_active(&mut self) {
-        if let Some(tab) = self.tabs.get(self.active) {
-            let _ = tab.webview.reload();
-        }
-    }
-
-    pub fn back(&mut self) {
-        if let Some(tab) = self.tabs.get(self.active) {
-            let _ = tab.webview.go_back();
-        }
-    }
-
     pub fn forward(&mut self) {
-        if let Some(tab) = self.tabs.get(self.active) {
-            let _ = tab.webview.go_forward();
+        if !self.history_step(1) {
+            if let Some(webview) = self.webview_active() {
+                let _ = webview.go_forward();
+            }
         }
+    }
+
+    /// Alterna a aba ativa entre a engine Rust pura e a WebView2.
+    ///
+    /// A WebView é criada ou derrubada na troca: no modo Lite não existe janela
+    /// filha, e no modo WebView a página é carregada do zero.
+    pub fn toggle_mode(&mut self, frame: &eframe::Frame, bounds: Rect, ctx: &egui::Context) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let mode = tab.mode.toggle();
+        let url = tab.url.clone();
+        let id = tab.id;
+
+        log_line(&format!("aba {id} agora modo={}", mode.label()));
+
+        if mode == TabMode::Lite {
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                tab.mode = TabMode::Lite;
+                // Destrói a WebView2: a aba passa a ser desenhada pelo egui.
+                tab.webview = None;
+                tab.page = None;
+                tab.error = None;
+            }
+            self.start_load(engine::LoadRequest::Get(url));
+            return;
+        }
+
+        match self.build_webview(frame, bounds, &url, id, ctx) {
+            Ok(webview) => {
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    tab.mode = TabMode::WebView;
+                    tab.webview = Some(webview);
+                    tab.loading = None;
+                }
+            }
+            Err(err) => {
+                log_line(&format!("aba {id} falhou ao virar WebView2: {err}"));
+                self.error = Some(format!("Falha ao criar o WebView: {err}"));
+            }
+        }
+    }
+
+    /// Desenha a aba ativa no modo Lite; devolve a ação pedida pelo clique.
+    pub fn render_lite(&mut self, ui: &mut egui::Ui) -> Option<renderer::RenderAction> {
+        renderer::paint_paper(ui);
+
+        let tab = self.tabs.get_mut(self.active)?;
+
+        if let Some(error) = tab.error.clone() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(40.0);
+                ui.label(egui::RichText::new("Falha ao carregar no modo Lite").size(20.0));
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(error).size(14.0).color(MUTED));
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new(
+                    "Use o botão WebView2 na barra para abrir com a WebView nativa.",
+                ));
+            });
+            return None;
+        }
+
+        if tab.loading.is_some() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(40.0);
+                ui.label(egui::RichText::new("Carregando...").size(18.0));
+            });
+            return None;
+        }
+
+        let page = tab.page.as_mut()?;
+        renderer::render_page(ui, page)
     }
 
     pub fn focus_active(&self) {
-        if let Some(tab) = self.tabs.get(self.active) {
-            let _ = tab.webview.focus();
+        if let Some(webview) = self.webview_active() {
+            let _ = webview.focus();
         }
     }
 
     pub fn focus_parent(&self) {
-        if let Some(tab) = self.tabs.get(self.active) {
-            let _ = tab.webview.focus_parent();
+        if let Some(webview) = self.webview_active() {
+            let _ = webview.focus_parent();
         }
+    }
+
+    /// WebView da aba ativa, se existir.
+    fn webview_active(&self) -> Option<&WebView> {
+        self.tabs
+            .get(self.active)
+            .and_then(|tab| tab.webview.as_ref())
+    }
+
+    /// Dispara o fetch da aba ativa em outra thread.
+    fn start_load(&mut self, request: engine::LoadRequest) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        tab.page = None;
+        tab.error = None;
+        tab.loading = Some(engine::spawn_load(&request));
+        log_line(&format!(
+            "carregando {} na aba {}",
+            request_url(&request),
+            tab.id
+        ));
+    }
+
+    /// Empilha o endereço no histórico, cortando o que havia depois.
+    fn push_history(&mut self, url: &str) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.history.truncate(tab.history_index + 1);
+            if tab.history.last().map(String::as_str) != Some(url) {
+                tab.history.push(url.to_string());
+                tab.history_index = tab.history.len() - 1;
+            }
+        }
+    }
+
+    /// Move o histórico do modo Lite e recarrega. `false` se não deu.
+    fn history_step(&mut self, direction: isize) -> bool {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return false;
+        };
+        if tab.webview.is_some() {
+            return false;
+        }
+
+        let next = tab.history_index as isize + direction;
+        if next < 0 {
+            return false;
+        }
+        let next = next as usize;
+        if next >= tab.history.len() {
+            return false;
+        }
+
+        tab.history_index = next;
+        let url = tab.history[tab.history_index].clone();
+        tab.url = url.clone();
+        self.start_load(engine::LoadRequest::Get(url));
+        true
     }
 
     /// Mostra só a aba ativa e reaplica os bounds em todas as abas.
@@ -338,20 +671,33 @@ impl Browser {
         }
 
         for (index, tab) in self.tabs.iter_mut().enumerate() {
+            // Aba no modo Lite: nada de janela filha para posicionar.
+            let Some(webview) = tab.webview.as_mut() else {
+                continue;
+            };
+
             let should_show = index == self.active;
             if tab.visible != should_show {
-                let _ = tab.webview.set_visible(should_show);
+                let _ = webview.set_visible(should_show);
                 tab.visible = should_show;
                 log_line(&format!("aba {} visivel={should_show}", tab.id));
             }
-            let actual = tab.webview.bounds().ok();
+            let actual = webview.bounds().ok();
             if !should_reapply_bounds(self.last_bounds, actual, bounds) {
                 continue;
             }
-            if let Err(err) = tab.webview.set_bounds(bounds) {
+            if let Err(err) = webview.set_bounds(bounds) {
                 log_line(&format!("aba {} set_bounds falhou: {err}", tab.id));
             }
         }
+    }
+}
+
+/// Endereço do pedido, para o log.
+fn request_url(request: &engine::LoadRequest) -> String {
+    match request {
+        engine::LoadRequest::Get(url) => url.clone(),
+        engine::LoadRequest::Form(form) => form.action.clone(),
     }
 }
 
@@ -511,5 +857,30 @@ mod tests {
     fn fallback_title_without_host_is_new_tab() {
         assert_eq!(fallback_title("https://"), "New Tab");
         assert_eq!(fallback_title(""), "New Tab");
+    }
+
+    #[test]
+    fn mode_toggles_and_labels() {
+        assert_eq!(TabMode::Lite.toggle(), TabMode::WebView);
+        assert_eq!(TabMode::WebView.toggle(), TabMode::Lite);
+        assert_eq!(TabMode::Lite.label(), "Lite");
+        assert_eq!(TabMode::WebView.label(), "WebView2");
+    }
+
+    #[test]
+    fn request_url_names_the_target() {
+        assert_eq!(
+            request_url(&engine::LoadRequest::Get("https://example.com".to_string())),
+            "https://example.com"
+        );
+        let form = engine::dom::FormSubmit {
+            action: "https://example.com/enviar".to_string(),
+            method: "post".to_string(),
+            fields: vec![("q".to_string(), "rust".to_string())],
+        };
+        assert_eq!(
+            request_url(&engine::LoadRequest::Form(form)),
+            "https://example.com/enviar"
+        );
     }
 }
